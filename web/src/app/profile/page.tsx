@@ -7,23 +7,48 @@ import { createClient } from '../../lib/supabase/client'
 import { encodeConfigToQuery } from '../../lib/game/engine'
 import { DEFAULT_CONFIG, type OpKey, type SessionConfig } from '../../types'
 
+// ---- Types ------------------------------------------------------------------
+
 type Profile = {
   id: string
   username: string
   avatar_url: string | null
   is_public: boolean
+  created_at: string | null
 }
 
-type TopSession = {
+type SessionRow = {
   id: string
   score: number
   started_at: string | null
+  is_clean: boolean | null
 }
 
-type ChartPoint = {
-  ts: number
-  score: number
-  isOutlier: boolean
+type ExtProfileStats = {
+  sessions_played: number
+  best_score: number
+  avg_score: number
+  problems_played: number
+  avg_latency_ms: number
+  target_ms: number
+  problems_per_game: number
+  sessions_last_7d: number
+  latency_7d_ago_ms: number | null
+  form_score: number | null
+  floor_score: number | null
+  prev_floor_score: number | null
+  warmup_score_1_3: number | null
+  warmup_score_4_6: number | null
+  warmup_score_7p: number | null
+  fatigue_lat_q1_ms: number | null
+  fatigue_lat_q2_ms: number | null
+  fatigue_lat_q3_ms: number | null
+  fatigue_lat_q4_ms: number | null
+  mis_entry_pct: number | null
+  total_keystrokes: number | null
+  left_out_count: number | null
+  best_session_id: string | null
+  points_on_table: number | null
 }
 
 type Weakness = {
@@ -39,30 +64,62 @@ type Weakness = {
   baseline_avg_ms: number | null
 }
 
-type ProfileStats = {
-  sessions_played: number
-  best_score: number
-  avg_score: number
-  problems_played: number
+type GridCell = {
+  op: OpKey
+  number: number
   avg_latency_ms: number
-  target_ms: number
-  problems_per_game: number
-  sessions_last_7d: number
-  latency_7d_ago_ms: number | null
+  sample_count: number
+  carry_avg_ms?: number | null
+  no_carry_avg_ms?: number | null
 }
 
-const OP_LABELS: Record<OpKey, string> = {
-  add: 'Addition',
-  sub: 'Subtraction',
-  mul: 'Multiplication',
-  div: 'Division',
+type OpStat = {
+  op: OpKey
+  think_p90_ms: number | null
+  type_p90_ms: number | null
+  carry_cost_ms: number | null
+  borrow_cost_ms: number | null
+  mis_entry_pct: number | null
+  early_avg_ms: number | null
+  current_avg_ms: number | null
 }
 
-const OP_SYMBOLS: Record<OpKey, string> = {
-  add: '+',
-  sub: '−',
-  mul: '×',
-  div: '÷',
+type BestProblem = {
+  seq: number
+  latency_ms: number
+  op: OpKey
+  a: number
+  b: number
+  answer: number
+}
+
+// ---- Constants --------------------------------------------------------------
+
+const OP_SYMBOLS: Record<OpKey, string> = { add: '+', sub: '−', mul: '×', div: '÷' }
+const OP_LABELS: Record<OpKey, string> = { add: 'Add', sub: 'Sub', mul: 'Mul', div: 'Div' }
+const OP_COLORS: Record<OpKey, string> = {
+  add: '#10b981',
+  sub: '#f59e0b',
+  mul: '#3b82f6',
+  div: '#a855f7',
+}
+
+// ---- Helpers ----------------------------------------------------------------
+
+function fmt(ms: number): string {
+  return (ms / 1000).toFixed(2) + 's'
+}
+
+function fmtMs(ms: number): string {
+  return ms >= 1000 ? (ms / 1000).toFixed(1) + 's' : ms.toFixed(0) + 'ms'
+}
+
+function latencyBg(ms: number | null | undefined): string {
+  if (!ms) return 'bg-zinc-800 text-zinc-600'
+  if (ms < 1500) return 'bg-emerald-700 text-emerald-100'
+  if (ms < 2500) return 'bg-yellow-700 text-yellow-100'
+  if (ms < 4000) return 'bg-amber-700 text-amber-100'
+  return 'bg-red-800 text-red-100'
 }
 
 function buildDrillConfig(w: Weakness): SessionConfig {
@@ -88,89 +145,234 @@ function buildDrillConfig(w: Weakness): SessionConfig {
   }
 }
 
-function ScoreChart({ data }: { data: ChartPoint[] }) {
-  if (data.length < 2) return null
+function rollingMedian(values: number[], window: number): number[] {
+  return values.map((_, i) => {
+    const slice = [...values.slice(Math.max(0, i - window + 1), i + 1)].sort((a, b) => a - b)
+    const mid = Math.floor(slice.length / 2)
+    return slice.length % 2 === 0 ? (slice[mid - 1] + slice[mid]) / 2 : slice[mid]
+  })
+}
 
-  const W = 400, H = 150
-  const padL = 40, padR = 16, padT = 12, padB = 28
+// ---- Sub-components ---------------------------------------------------------
+
+function Card({ title, children, className = '' }: {
+  title?: string
+  children: React.ReactNode
+  className?: string
+}) {
+  return (
+    <div className={`bg-zinc-900 rounded-lg border border-zinc-800 p-4 ${className}`}>
+      {title && <h3 className="text-xs text-zinc-500 uppercase tracking-widest mb-3">{title}</h3>}
+      {children}
+    </div>
+  )
+}
+
+function StatCard({ label, value, sub }: { label: string; value: string | number; sub?: string }) {
+  return (
+    <div className="bg-zinc-900 rounded-lg border border-zinc-800 px-4 py-3">
+      <p className="text-xs text-zinc-500 uppercase tracking-wider mb-1">{label}</p>
+      <p className="text-white font-bold text-2xl leading-none">{value}</p>
+      {sub && <p className="text-zinc-500 text-xs mt-1.5">{sub}</p>}
+    </div>
+  )
+}
+
+function ScoreHistoryChart({ sessions }: { sessions: SessionRow[] }) {
+  const sorted = [...sessions]
+    .filter(s => s.started_at)
+    .sort((a, b) => a.started_at!.localeCompare(b.started_at!))
+
+  if (sorted.length < 2) {
+    return <p className="text-zinc-600 text-sm py-8 text-center">Chart appears after your second ranked game.</p>
+  }
+
+  const W = 580, H = 200
+  const padL = 40, padR = 16, padT = 16, padB = 32
   const plotW = W - padL - padR
   const plotH = H - padT - padB
 
-  const scores = data.map(d => d.score)
+  const scores = sorted.map(s => s.score)
   const minScore = Math.min(...scores)
   const maxScore = Math.max(...scores)
   const scoreRange = Math.max(maxScore - minScore, 1)
 
-  const minTs = data[0].ts
-  const maxTs = data[data.length - 1].ts
+  const timestamps = sorted.map(s => new Date(s.started_at!).getTime())
+  const minTs = timestamps[0]
+  const maxTs = timestamps[timestamps.length - 1]
   const tsRange = Math.max(maxTs - minTs, 1)
 
   const toX = (ts: number) => padL + ((ts - minTs) / tsRange) * plotW
   const toY = (s: number) => padT + plotH - ((s - minScore) / scoreRange) * plotH
 
-  // Main line through non-outliers
-  const main = data.filter(d => !d.isOutlier)
-  const mainPath = main.length > 1
-    ? main.map((d, i) => `${i === 0 ? 'M' : 'L'}${toX(d.ts).toFixed(1)},${toY(d.score).toFixed(1)}`).join(' ')
+  const cleanSorted = sorted.filter(s => s.is_clean === true)
+  const cleanMedians = rollingMedian(cleanSorted.map(s => s.score), 5)
+  const formPath = cleanSorted.length > 1
+    ? cleanSorted.map((s, i) => {
+        const x = toX(new Date(s.started_at!).getTime())
+        const y = toY(cleanMedians[i])
+        return `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`
+      }).join(' ')
     : null
 
-  // Linear regression trend line (index-based x for clean slope)
-  const n = data.length
-  const sumX = (n * (n - 1)) / 2
-  const sumX2 = (n * (n - 1) * (2 * n - 1)) / 6
-  const sumY = scores.reduce((a, b) => a + b, 0)
-  const sumXY = data.reduce((a, d, i) => a + i * d.score, 0)
-  const denom = n * sumX2 - sumX * sumX
-  const slope = denom !== 0 ? (n * sumXY - sumX * sumY) / denom : 0
-  const intercept = (sumY - slope * sumX) / n
-  const ty1 = Math.max(padT, Math.min(padT + plotH, toY(intercept)))
-  const ty2 = Math.max(padT, Math.min(padT + plotH, toY(slope * (n - 1) + intercept)))
-
+  const fmtDate = (ts: number) =>
+    new Date(ts).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
   const yTicks = [minScore, Math.round((minScore + maxScore) / 2), maxScore]
-  const fmtDate = (ts: number) => new Date(ts).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
 
   return (
-    <svg viewBox={`0 0 ${W} ${H}`} className="w-full" style={{ maxWidth: W }}>
-      {/* Grid lines */}
+    <svg viewBox={`0 0 ${W} ${H}`} className="w-full">
       {yTicks.map(v => (
         <line key={v} x1={padL} y1={toY(v)} x2={W - padR} y2={toY(v)} stroke="#27272a" strokeWidth="1" />
       ))}
-      {/* Y labels */}
       {yTicks.map(v => (
-        <text key={v} x={padL - 5} y={toY(v) + 4} fill="#52525b" fontSize="9" textAnchor="end" fontFamily="monospace">{v}</text>
+        <text key={v} x={padL - 6} y={toY(v) + 4} fill="#52525b" fontSize="9" textAnchor="end" fontFamily="monospace">{v}</text>
       ))}
-      {/* Trend line */}
-      <line
-        x1={toX(minTs).toFixed(1)} y1={ty1.toFixed(1)}
-        x2={toX(maxTs).toFixed(1)} y2={ty2.toFixed(1)}
-        stroke="#60a5fa" strokeWidth="1.5" strokeDasharray="4,3" opacity="0.7"
+      <line x1={padL} y1={toY(maxScore)} x2={W - padR} y2={toY(maxScore)} stroke="#3f3f46" strokeWidth="1" strokeDasharray="4,3" />
+      <path
+        d={sorted.map((s, i) => {
+          const x = toX(new Date(s.started_at!).getTime())
+          const y = toY(s.score)
+          return `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`
+        }).join(' ')}
+        fill="none" stroke="#3f3f46" strokeWidth="1.5" strokeLinejoin="round" strokeLinecap="round"
       />
-      {/* Main line */}
-      {mainPath && (
-        <path d={mainPath} fill="none" stroke="#e4e4e7" strokeWidth="1.5" strokeLinejoin="round" strokeLinecap="round" />
+      {formPath && (
+        <path d={formPath} fill="none" stroke="#60a5fa" strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" />
       )}
-      {/* Outlier dots */}
-      {data.filter(d => d.isOutlier).map((d, i) => (
-        <circle key={i} cx={toX(d.ts).toFixed(1)} cy={toY(d.score).toFixed(1)} r="2.5" fill="#3f3f46" />
-      ))}
-      {/* X axis labels */}
-      <text x={padL} y={H - 6} fill="#52525b" fontSize="9" textAnchor="start" fontFamily="monospace">{fmtDate(minTs)}</text>
-      <text x={W - padR} y={H - 6} fill="#52525b" fontSize="9" textAnchor="end" fontFamily="monospace">{fmtDate(maxTs)}</text>
+      {sorted.map((s, i) => {
+        const x = toX(new Date(s.started_at!).getTime())
+        const y = toY(s.score)
+        const clean = s.is_clean !== false
+        return clean ? (
+          <circle key={i} cx={x} cy={y} r="3" fill="#e4e4e7" />
+        ) : (
+          <circle key={i} cx={x} cy={y} r="3" fill="#09090b" stroke="#52525b" strokeWidth="1.5" />
+        )
+      })}
+      <text x={padL} y={H - 8} fill="#52525b" fontSize="9" textAnchor="start" fontFamily="monospace">{fmtDate(minTs)}</text>
+      <text x={W - padR} y={H - 8} fill="#52525b" fontSize="9" textAnchor="end" fontFamily="monospace">{fmtDate(maxTs)}</text>
+      {formPath && (
+        <>
+          <line x1={W - padR - 56} y1={padT + 8} x2={W - padR - 42} y2={padT + 8} stroke="#60a5fa" strokeWidth="2" />
+          <text x={W - padR - 38} y={padT + 12} fill="#60a5fa" fontSize="9" fontFamily="monospace">form</text>
+        </>
+      )}
     </svg>
   )
 }
 
+function WeakSpotsHeatmap({ grid }: { grid: GridCell[] }) {
+  const NUMBERS = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+  const GRID_OPS: OpKey[] = ['mul', 'add', 'sub', 'div']
+  const [hovered, setHovered] = useState<GridCell | null>(null)
+
+  const cellMap = new Map<string, GridCell>()
+  grid.forEach(c => cellMap.set(`${c.op}-${c.number}`, c))
+
+  if (grid.length === 0) {
+    return <p className="text-zinc-600 text-sm">No heatmap data yet. Play more ranked games.</p>
+  }
+
+  return (
+    <div>
+      <div className="overflow-x-auto">
+        <table className="text-xs font-mono border-collapse">
+          <thead>
+            <tr>
+              <th className="w-7 pb-1" />
+              {GRID_OPS.map(op => (
+                <th key={op} className="text-zinc-400 pb-1.5 w-14 text-center font-normal text-sm">
+                  {OP_SYMBOLS[op]}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {NUMBERS.map(n => (
+              <tr key={n}>
+                <td className="text-zinc-500 pr-2 text-right py-0.5">{n}</td>
+                {GRID_OPS.map(op => {
+                  const cell = cellMap.get(`${op}-${n}`)
+                  return (
+                    <td
+                      key={op}
+                      className={`text-center py-1 px-0.5 cursor-default select-none rounded-sm transition-opacity ${latencyBg(cell?.avg_latency_ms)}`}
+                      title={cell ? `${OP_LABELS[op]} ${n}: ${fmt(cell.avg_latency_ms)} (n=${cell.sample_count})` : 'No data'}
+                      onMouseEnter={() => { if (cell) setHovered(cell) }}
+                      onMouseLeave={() => setHovered(null)}
+                    >
+                      {cell ? fmtMs(cell.avg_latency_ms) : <span className="opacity-20">·</span>}
+                    </td>
+                  )
+                })}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {hovered && (hovered.carry_avg_ms != null || hovered.no_carry_avg_ms != null) && (
+        <div className="mt-2 text-xs text-zinc-400 bg-zinc-800 rounded px-3 py-2">
+          {OP_LABELS[hovered.op]} {hovered.number}
+          {hovered.carry_avg_ms != null && <> · carry {fmtMs(hovered.carry_avg_ms)}</>}
+          {hovered.no_carry_avg_ms != null && <> · no-carry {fmtMs(hovered.no_carry_avg_ms)}</>}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function BestGameChart({ problems }: { problems: BestProblem[] }) {
+  if (problems.length === 0) return null
+
+  const W = 580, H = 160
+  const padL = 48, padR = 16, padT = 12, padB = 28
+  const plotW = W - padL - padR
+  const plotH = H - padT - padB
+
+  const maxLatency = Math.max(...problems.map(p => p.latency_ms), 1)
+  const avg = problems.reduce((s, p) => s + p.latency_ms, 0) / problems.length
+  const barW = plotW / problems.length
+  const avgY = padT + plotH - (avg / maxLatency) * plotH
+
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} className="w-full">
+      <line x1={padL} y1={avgY} x2={W - padR} y2={avgY} stroke="#52525b" strokeWidth="1" strokeDasharray="3,2" />
+      <text x={padL - 4} y={avgY + 4} fill="#52525b" fontSize="9" textAnchor="end" fontFamily="monospace">{fmtMs(avg)}</text>
+      {problems.map((p, i) => {
+        const x = padL + i * barW
+        const barH = (p.latency_ms / maxLatency) * plotH
+        const y = padT + plotH - barH
+        return (
+          <rect key={i} x={x + 0.5} y={y} width={Math.max(barW - 1, 0.5)} height={barH} fill={OP_COLORS[p.op]} opacity={0.8} />
+        )
+      })}
+      <text x={padL - 6} y={padT + 4} fill="#52525b" fontSize="9" textAnchor="end" fontFamily="monospace">{fmtMs(maxLatency)}</text>
+      <text x={padL - 6} y={padT + plotH + 4} fill="#52525b" fontSize="9" textAnchor="end" fontFamily="monospace">0</text>
+      {(['add', 'mul', 'sub', 'div'] as OpKey[]).map((op, i) => (
+        <g key={op} transform={`translate(${padL + i * 54},${H - 8})`}>
+          <rect x="0" y="-7" width="8" height="8" fill={OP_COLORS[op]} opacity={0.8} />
+          <text x="11" y="0" fill="#71717a" fontSize="9" fontFamily="monospace">{OP_LABELS[op]}</text>
+        </g>
+      ))}
+    </svg>
+  )
+}
+
+// ---- Main page --------------------------------------------------------------
+
 export default function ProfilePage() {
   const router = useRouter()
   const [profile, setProfile] = useState<Profile | null>(null)
-  const [topScores, setTopScores] = useState<TopSession[]>([])
-  const [chartData, setChartData] = useState<ChartPoint[]>([])
-  const [totalGames, setTotalGames] = useState(0)
+  const [sessions, setSessions] = useState<SessionRow[]>([])
+  const [stats, setStats] = useState<ExtProfileStats | null>(null)
   const [weaknesses, setWeaknesses] = useState<Weakness[]>([])
-  const [profileStats, setProfileStats] = useState<ProfileStats | null>(null)
+  const [grid, setGrid] = useState<GridCell[]>([])
+  const [opStats, setOpStats] = useState<OpStat[]>([])
+  const [bestProblems, setBestProblems] = useState<BestProblem[]>([])
+  const [rank, setRank] = useState<number | null>(null)
   const [loading, setLoading] = useState(true)
-  const [toggling, setToggling] = useState(false)
   const [pageError, setPageError] = useState<string | null>(null)
+  const [toggling, setToggling] = useState(false)
   const [toggleError, setToggleError] = useState<string | null>(null)
 
   useEffect(() => {
@@ -186,78 +388,79 @@ export default function ProfilePage() {
         const [
           { data: profileData, error: profileError },
           { data: sessionsData },
-          { count },
-          { data: weaknessData },
-          { data: topScoresData },
           { data: statsData },
+          { data: weaknessData },
+          { data: gridData },
+          { data: opStatsData },
+          { data: lbData },
         ] = await Promise.all([
           supabase
             .from('profiles')
-            .select('id, username, avatar_url, is_public')
+            .select('id, username, avatar_url, is_public, created_at')
             .eq('id', userId)
             .single(),
           supabase
             .from('sessions')
-            .select('id, score, started_at')
+            .select('id, score, started_at, is_clean')
             .eq('user_id', userId)
             .eq('mode', 'ranked')
             .order('started_at', { ascending: false })
-            .limit(200),
+            .limit(300),
           supabase
-            .from('sessions')
-            .select('*', { count: 'exact', head: true })
+            .from('profile_stats')
+            .select([
+              'sessions_played', 'best_score', 'avg_score', 'problems_played',
+              'avg_latency_ms', 'target_ms', 'problems_per_game', 'sessions_last_7d', 'latency_7d_ago_ms',
+              'form_score', 'floor_score', 'prev_floor_score',
+              'warmup_score_1_3', 'warmup_score_4_6', 'warmup_score_7p',
+              'fatigue_lat_q1_ms', 'fatigue_lat_q2_ms', 'fatigue_lat_q3_ms', 'fatigue_lat_q4_ms',
+              'mis_entry_pct', 'total_keystrokes', 'left_out_count', 'best_session_id', 'points_on_table',
+            ].join(', '))
             .eq('user_id', userId)
-            .eq('mode', 'ranked'),
+            .maybeSingle(),
           supabase
             .from('user_weaknesses')
             .select('rank, op, band_a_min, band_a_max, band_b_min, band_b_max, avg_latency_ms, sample_count, improvement_pct, baseline_avg_ms')
             .eq('user_id', userId)
-            .order('rank', { ascending: true }),
+            .order('rank', { ascending: true })
+            .limit(4),
           supabase
-            .from('sessions')
-            .select('id, score, started_at')
-            .eq('user_id', userId)
-            .eq('mode', 'ranked')
-            .order('score', { ascending: false })
-            .limit(5),
-          supabase
-            .from('profile_stats')
-            .select('sessions_played, best_score, avg_score, problems_played, avg_latency_ms, target_ms, problems_per_game, sessions_last_7d, latency_7d_ago_ms')
+            .from('number_grid_stats')
+            .select('grid')
             .eq('user_id', userId)
             .maybeSingle(),
+          supabase
+            .from('op_stats')
+            .select('op, think_p90_ms, type_p90_ms, carry_cost_ms, borrow_cost_ms, mis_entry_pct, early_avg_ms, current_avg_ms')
+            .eq('user_id', userId),
+          supabase.rpc('get_leaderboard', { p_period: 'alltime', p_limit: 200 }),
         ])
 
-        if (profileError) {
-          setPageError('Failed to load profile. Please refresh.')
-          return
-        }
-
+        if (profileError) { setPageError('Failed to load profile.'); return }
         if (!profileData?.username) { router.replace('/register'); return }
 
-        setProfile(profileData)
-        setTotalGames(count ?? 0)
-        setTopScores(topScoresData ?? [])
+        setProfile(profileData as Profile)
+        setSessions((sessionsData ?? []) as SessionRow[])
+        if (statsData) setStats(statsData as unknown as ExtProfileStats)
         setWeaknesses((weaknessData ?? []) as Weakness[])
-        if (statsData) setProfileStats(statsData as ProfileStats)
+        setGrid(((gridData as { grid?: GridCell[] } | null)?.grid ?? []) as GridCell[])
+        setOpStats((opStatsData ?? []) as OpStat[])
 
-        const sortedSessions = (sessionsData ?? [])
-          .filter(s => s.started_at)
-          .sort((a, b) => a.started_at!.localeCompare(b.started_at!))
-          .map(s => ({ ts: new Date(s.started_at!).getTime(), score: s.score }))
-
-        let chartPoints: ChartPoint[]
-        if (sortedSessions.length >= 4) {
-          const vals = [...sortedSessions.map(s => s.score)].sort((a, b) => a - b)
-          const q1 = vals[Math.floor(vals.length * 0.25)]
-          const q3 = vals[Math.floor(vals.length * 0.75)]
-          const iqr = q3 - q1
-          const lo = q1 - 1.5 * iqr
-          const hi = q3 + 1.5 * iqr
-          chartPoints = sortedSessions.map(s => ({ ...s, isOutlier: iqr > 0 && (s.score < lo || s.score > hi) }))
-        } else {
-          chartPoints = sortedSessions.map(s => ({ ...s, isOutlier: false }))
+        if (lbData && profileData.username) {
+          const idx = (lbData as Array<{ username: string }>)
+            .findIndex(r => r.username === profileData.username)
+          if (idx !== -1) setRank(idx + 1)
         }
-        setChartData(chartPoints)
+
+        const bestSid = (statsData as unknown as ExtProfileStats | null)?.best_session_id
+        if (bestSid) {
+          const { data: bp } = await supabase
+            .from('problems')
+            .select('seq, latency_ms, op, a, b, answer')
+            .eq('session_id', bestSid)
+            .order('seq', { ascending: true })
+          setBestProblems((bp ?? []) as BestProblem[])
+        }
       } catch (err) {
         console.error('[profile] load failed:', err)
         setPageError('Something went wrong loading your profile.')
@@ -275,18 +478,15 @@ export default function ProfilePage() {
     setToggling(true)
     const supabase = createClient()
     const next = !profile.is_public
-    const { error } = await supabase
-      .from('profiles')
-      .update({ is_public: next })
-      .eq('id', profile.id)
+    const { error } = await supabase.from('profiles').update({ is_public: next }).eq('id', profile.id)
     if (!error) setProfile({ ...profile, is_public: next })
-    else setToggleError('Failed to save. Please try again.')
+    else setToggleError('Failed to save.')
     setToggling(false)
   }
 
   if (loading || (pageError && !profile)) {
     return (
-      <div className="min-h-screen bg-black text-white font-mono">
+      <div className="min-h-screen bg-zinc-950 text-white font-mono">
         <Nav />
         <div className="flex items-center justify-center h-64">
           {pageError
@@ -300,211 +500,484 @@ export default function ProfilePage() {
 
   if (!profile) return null
 
+  const recentRuns = [...sessions]
+    .sort((a, b) => (b.started_at ?? '').localeCompare(a.started_at ?? ''))
+    .slice(0, 15)
 
+  const sinceYear = profile.created_at ? new Date(profile.created_at).getFullYear() : null
+  const sortedWeaknesses = [...weaknesses].sort((a, b) => a.rank - b.rank)
+
+  const plannerSteps: Array<{ label: string; detail: string; action?: () => void; actionLabel?: string }> = [
+    { label: 'Warm up', detail: 'Play 1 ranked game to get in the zone.' },
+  ]
+  if (sortedWeaknesses[0]) {
+    const w = sortedWeaknesses[0]
+    plannerSteps.push({
+      label: `Drill ${OP_LABELS[w.op]}`,
+      detail: `${OP_SYMBOLS[w.op]} ${w.band_a_min}–${w.band_a_max} × ${w.band_b_min}–${w.band_b_max} · avg ${fmt(w.avg_latency_ms)}`,
+      action: () => router.push(`/drill?config=${encodeConfigToQuery(buildDrillConfig(w))}`),
+      actionLabel: 'Drill',
+    })
+  }
+  if (sortedWeaknesses[1]) {
+    const w = sortedWeaknesses[1]
+    plannerSteps.push({
+      label: `Drill ${OP_LABELS[w.op]}`,
+      detail: `${OP_SYMBOLS[w.op]} ${w.band_a_min}–${w.band_a_max} × ${w.band_b_min}–${w.band_b_max} · avg ${fmt(w.avg_latency_ms)}`,
+      action: () => router.push(`/drill?config=${encodeConfigToQuery(buildDrillConfig(w))}`),
+      actionLabel: 'Drill',
+    })
+  }
+  plannerSteps.push({ label: 'Play ranked', detail: 'Cash in your drill work. Aim to beat your form score.' })
+  plannerSteps.push({ label: 'Review', detail: 'Check your form score. Did it move?' })
 
   return (
-    <div className="min-h-screen bg-black text-white font-mono">
+    <div className="min-h-screen bg-zinc-950 text-white font-mono">
       <Nav />
-      <main className="max-w-lg mx-auto px-6 py-8 space-y-8">
+      <main className="max-w-6xl mx-auto px-4 sm:px-6 py-6 space-y-6">
 
-        <button
-          onClick={() => router.push('/play')}
-          className="w-full py-3 rounded font-mono font-bold text-lg bg-zinc-100 hover:bg-white text-black transition-colors"
-        >
-          Play
-        </button>
-
-        <div className="flex items-center gap-4">
-          {profile.avatar_url ? (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img
-              src={profile.avatar_url}
-              alt={profile.username}
-              className="w-16 h-16 rounded-full object-cover border border-zinc-700"
-            />
-          ) : (
-            <div className="w-16 h-16 rounded-full bg-zinc-900 border border-zinc-700 flex items-center justify-center text-zinc-600 text-xs">
-              photo
-            </div>
-          )}
-          <div>
-            <p className="text-xl font-bold">{profile.username}</p>
-            <div className="flex gap-6 mt-2">
-              <div>
-                <p className="text-xs text-zinc-600">Personal best</p>
-                <p className="text-white font-bold text-lg">{topScores[0]?.score ?? '—'}</p>
+        {/* Header */}
+        <div className="flex flex-col sm:flex-row items-start sm:items-center gap-4">
+          <div className="flex items-center gap-4 flex-1 min-w-0">
+            {profile.avatar_url ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src={profile.avatar_url}
+                alt={profile.username}
+                className="w-16 h-16 rounded-full object-cover border border-zinc-700 shrink-0"
+              />
+            ) : (
+              <div className="w-16 h-16 rounded-full bg-zinc-900 border border-zinc-700 flex items-center justify-center text-zinc-600 text-xs shrink-0">
+                photo
               </div>
-              <div>
-                <p className="text-xs text-zinc-600">Ranked games</p>
-                <p className="text-white font-bold text-lg">{totalGames}</p>
-              </div>
+            )}
+            <div className="min-w-0">
+              <h1 className="text-2xl font-bold truncate">{profile.username}</h1>
+              <p className="text-zinc-500 text-sm mt-0.5">
+                {sinceYear ? `Since ${sinceYear}` : ''}
+                {stats ? ` · ${stats.sessions_played} sessions` : ''}
+                {rank ? ` · #${rank} on the board` : ''}
+              </p>
             </div>
+          </div>
+          <div className="flex gap-2 w-full sm:w-auto shrink-0">
+            {sortedWeaknesses[0] && (
+              <button
+                onClick={() => router.push(`/drill?config=${encodeConfigToQuery(buildDrillConfig(sortedWeaknesses[0]))}`)}
+                className="flex-1 sm:flex-none px-4 py-2 rounded font-mono font-bold text-sm bg-zinc-700 hover:bg-zinc-600 text-white transition-colors"
+              >
+                Drill weakest
+              </button>
+            )}
+            <button
+              onClick={() => router.push('/play')}
+              className="flex-1 sm:flex-none px-4 py-2 rounded font-mono font-bold text-sm bg-zinc-100 hover:bg-white text-black transition-colors"
+            >
+              Play ranked
+            </button>
           </div>
         </div>
 
-        {profileStats && (
-          <div className="grid grid-cols-2 gap-3">
-            <div className="bg-zinc-900 rounded px-4 py-3">
-              <p className="text-xs text-zinc-500">Avg speed</p>
-              {(() => {
-                const cur = profileStats.avg_latency_ms / 1000
-                const old = profileStats.latency_7d_ago_ms
-                const pct = old ? Math.round((old - profileStats.avg_latency_ms) / old * 100) : null
-                return (
-                  <p className="text-white font-bold text-lg">
-                    {cur.toFixed(2)}s
-                    {pct !== null && pct !== 0 && (
-                      <span className={`ml-1 text-xs font-normal ${pct > 0 ? 'text-emerald-400' : 'text-amber-500'}`}>
-                        {pct > 0 ? `↓${pct}%` : `↑${Math.abs(pct)}%`}
-                      </span>
-                    )}
-                  </p>
-                )
-              })()}
-              <p className="text-xs text-zinc-600 mt-0.5">target {(profileStats.target_ms / 1000).toFixed(2)}s</p>
-            </div>
-            <div className="bg-zinc-900 rounded px-4 py-3">
-              <p className="text-xs text-zinc-500">Problems solved</p>
-              <p className="text-white font-bold text-lg">{profileStats.problems_played.toLocaleString()}</p>
-              <p className="text-xs text-zinc-600 mt-0.5">{profileStats.problems_per_game.toFixed(0)}/game avg</p>
-            </div>
-            <div className="bg-zinc-900 rounded px-4 py-3">
-              <p className="text-xs text-zinc-500">This week</p>
-              <p className="text-white font-bold text-lg">{profileStats.sessions_last_7d} games</p>
-            </div>
-            <div className="bg-zinc-900 rounded px-4 py-3">
-              <p className="text-xs text-zinc-500">Avg score</p>
-              <p className="text-white font-bold text-lg">{profileStats.avg_score.toFixed(1)}</p>
-            </div>
+        {/* Stats bar */}
+        {stats && (
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+            <StatCard label="Best" value={stats.best_score} />
+            <StatCard label="Ranked Runs" value={stats.sessions_played} />
+            <StatCard
+              label="Form"
+              value={stats.form_score != null ? Math.round(stats.form_score) : '—'}
+              sub="5-game median"
+            />
+            <StatCard
+              label="Floor"
+              value={stats.floor_score != null ? Math.round(stats.floor_score) : '—'}
+              sub={stats.prev_floor_score != null ? `was ${Math.round(stats.prev_floor_score)}` : 'worst of last 10'}
+            />
+            <StatCard
+              label="On the Table"
+              value={stats.points_on_table != null ? `+${stats.points_on_table.toFixed(1)}` : '—'}
+              sub="pts/game potential"
+            />
           </div>
         )}
 
-        <div>
-          <h2 className="text-xs text-zinc-500 uppercase tracking-widest mb-3">Top scores</h2>
-          {topScores.length === 0 ? (
-            <p className="text-zinc-600 text-sm">
-              No ranked games yet.{' '}
-              <button onClick={() => router.push('/play')} className="text-zinc-400 underline">
-                Play now
-              </button>
-            </p>
-          ) : (
-            <div className="space-y-2">
-              {topScores.map((s, i) => (
-                <div key={s.id} className="flex items-center text-sm">
-                  <span className="text-zinc-600 w-6">#{i + 1}</span>
-                  <span className="flex-1 text-white font-bold">{s.score}</span>
-                  <span className="text-zinc-500 text-xs">{s.started_at?.slice(0, 10) ?? '—'}</span>
-                </div>
-              ))}
-            </div>
-          )}
+        {/* Score history + Recent runs */}
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+          <div className="lg:col-span-2">
+            <Card title="Score History">
+              <ScoreHistoryChart sessions={sessions} />
+              <div className="mt-2 flex gap-4 text-xs text-zinc-500">
+                <span className="flex items-center gap-1.5">
+                  <span className="inline-block w-2.5 h-2.5 rounded-full bg-zinc-200" /> clean
+                </span>
+                <span className="flex items-center gap-1.5">
+                  <span className="inline-block w-2.5 h-2.5 rounded-full border border-zinc-500" style={{ background: '#09090b' }} /> quit
+                </span>
+                <span className="flex items-center gap-1.5">
+                  <span className="inline-block w-4 h-0.5 bg-blue-400 rounded" /> form
+                </span>
+              </div>
+            </Card>
+          </div>
+          <Card title="Recent Runs">
+            {recentRuns.length === 0 ? (
+              <p className="text-zinc-600 text-sm">No ranked games yet.</p>
+            ) : (
+              <div className="space-y-1.5">
+                {recentRuns.map(s => (
+                  <div key={s.id} className="flex items-center gap-2 text-sm">
+                    <span className="text-white font-bold w-7 shrink-0">{s.score}</span>
+                    <span className="text-zinc-500 text-xs flex-1 truncate">
+                      {s.started_at
+                        ? new Date(s.started_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+                        : '—'}
+                    </span>
+                    {s.score === stats?.best_score && (
+                      <span className="text-xs text-amber-400 bg-amber-900/30 px-1.5 py-0.5 rounded shrink-0">BEST</span>
+                    )}
+                    {s.is_clean === false && (
+                      <span className="text-xs text-zinc-500 bg-zinc-800 px-1.5 py-0.5 rounded shrink-0">QUIT</span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </Card>
         </div>
 
-        <div>
-          <h2 className="text-xs text-zinc-500 uppercase tracking-widest mb-3">Score history</h2>
-          {chartData.length >= 2 ? (
-            <ScoreChart data={chartData} />
-          ) : (
-            <p className="text-zinc-600 text-sm">Chart appears after your second ranked game.</p>
-          )}
-        </div>
-
-        <div>
-          <h2 className="text-xs text-zinc-500 uppercase tracking-widest mb-3">Targeted drills</h2>
-          <div className="space-y-2">
-            {(() => {
-              // Pipeline rank is already set by points-lost model — use it directly
-              const sorted = [...weaknesses].sort((a, b) => a.rank - b.rank)
-              const slots = Array.from({ length: 4 }, (_, i) => ({ priority: i + 1, w: sorted[i] ?? null }))
-              return slots.map(({ priority, w }) => {
-                if (!w) {
+        {/* Weak spots + Drill next */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <Card title="Weak Spots">
+            <WeakSpotsHeatmap grid={grid} />
+          </Card>
+          <Card title="Drill Next">
+            {weaknesses.length === 0 ? (
+              <p className="text-zinc-600 text-sm">Unlock with more ranked games.</p>
+            ) : (
+              <div className="space-y-2">
+                {sortedWeaknesses.map(w => {
+                  const faster = w.improvement_pct != null && w.improvement_pct > 1
+                  const slower = w.improvement_pct != null && w.improvement_pct < -1
                   return (
-                    <div
-                      key={priority}
-                      className="flex items-center justify-between bg-zinc-900 border border-zinc-900 rounded px-4 py-3"
-                    >
-                      <div className="flex items-center gap-3">
-                        <span className="text-zinc-700 text-xs w-4">#{priority}</span>
-                        <span className="text-zinc-700 text-sm">Unlock with more games</span>
-                      </div>
-                    </div>
-                  )
-                }
-
-                const rangeStr = `${w.band_a_min}–${w.band_a_max} ${OP_SYMBOLS[w.op]} ${w.band_b_min}–${w.band_b_max}`
-                const configParam = encodeConfigToQuery(buildDrillConfig(w))
-                const currentStr = `${(w.avg_latency_ms / 1000).toFixed(1)}s`
-                const imp = w.improvement_pct
-                const baseline = w.baseline_avg_ms
-                const faster = imp != null && imp > 1
-                const slower = imp != null && imp < -1
-
-                return (
-                  <div
-                    key={priority}
-                    className="flex items-center justify-between bg-zinc-900 border border-zinc-800 rounded px-4 py-3"
-                  >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <span className="text-zinc-600 text-xs w-4 shrink-0">#{priority}</span>
-                      <div className="min-w-0">
-                        <p className="text-sm text-white">{OP_LABELS[w.op]}</p>
+                    <div key={w.rank} className="flex items-center gap-3 p-2.5 bg-zinc-800 rounded-lg">
+                      <span className="text-zinc-500 text-xs w-4 shrink-0">#{w.rank}</span>
+                      <span className="text-zinc-200 text-lg font-bold w-5 text-center shrink-0">{OP_SYMBOLS[w.op]}</span>
+                      <div className="flex-1 min-w-0">
+                        <p className="text-sm text-white">{w.band_a_min}–{w.band_a_max} {OP_SYMBOLS[w.op]} {w.band_b_min}–{w.band_b_max}</p>
                         <p className="text-xs text-zinc-500 mt-0.5">
-                          {rangeStr}
-                          {baseline != null && imp != null ? (
-                            <>
-                              {' · '}
-                              <span className="text-zinc-400">{(baseline / 1000).toFixed(1)}s</span>
-                              <span className="text-zinc-600"> → </span>
-                              <span className={faster ? 'text-emerald-400' : slower ? 'text-amber-500' : 'text-zinc-400'}>{currentStr}</span>
-                              {(faster || slower) && (
-                                <span className={`ml-1 ${faster ? 'text-emerald-400' : 'text-amber-500'}`}>
-                                  {faster ? `↓${Math.round(imp)}%` : `↑${Math.round(Math.abs(imp))}%`}
-                                </span>
-                              )}
-                            </>
-                          ) : (
-                            <span> · {currentStr} avg</span>
+                          {fmt(w.avg_latency_ms)} avg
+                          {w.baseline_avg_ms != null && w.improvement_pct != null && (
+                            <span className={`ml-1.5 ${faster ? 'text-emerald-400' : slower ? 'text-amber-500' : 'text-zinc-500'}`}>
+                              {faster ? `↓${Math.round(w.improvement_pct)}%` : slower ? `↑${Math.round(Math.abs(w.improvement_pct))}% slower` : 'flat'}
+                            </span>
                           )}
                         </p>
                       </div>
+                      <button
+                        onClick={() => router.push(`/drill?config=${encodeConfigToQuery(buildDrillConfig(w))}`)}
+                        className="px-3 py-1 rounded text-xs font-mono bg-zinc-100 hover:bg-white text-black transition-colors shrink-0"
+                      >
+                        Drill
+                      </button>
                     </div>
-                    <button
-                      onClick={() => router.push(`/drill?config=${configParam}`)}
-                      className="px-3 py-1 rounded text-xs font-mono bg-zinc-100 hover:bg-white text-black transition-colors shrink-0 ml-4"
-                    >
-                      Drill
-                    </button>
+                  )
+                })}
+                {Array.from({ length: Math.max(0, 4 - weaknesses.length) }).map((_, i) => (
+                  <div key={i} className="flex items-center gap-3 p-2.5 bg-zinc-800/40 rounded-lg">
+                    <span className="text-zinc-700 text-xs w-4">#{weaknesses.length + i + 1}</span>
+                    <span className="text-zinc-700 text-sm">Unlock with more games</span>
                   </div>
-                )
-              })
-            })()}
-          </div>
+                ))}
+              </div>
+            )}
+          </Card>
         </div>
 
-        <div className="pt-2 border-t border-zinc-800">
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="text-sm text-white">Show on leaderboard</p>
-              <p className="text-xs text-zinc-500 mt-0.5">Makes your profile public</p>
-            </div>
-            <button
-              onClick={togglePublic}
-              disabled={toggling}
-              className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors disabled:opacity-40 ${
-                profile.is_public ? 'bg-zinc-200' : 'bg-zinc-700'
-              }`}
-            >
-              <span
-                className={`inline-block h-4 w-4 rounded-full bg-black transition-transform ${
-                  profile.is_public ? 'translate-x-6' : 'translate-x-1'
-                }`}
-              />
-            </button>
+        {/* Analytics row 1 */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          <Card title="Did the Drill Work?">
+            {weaknesses.filter(w => w.baseline_avg_ms != null).length === 0 ? (
+              <p className="text-zinc-600 text-sm">Drill data appears after your first drill session.</p>
+            ) : (
+              <div className="space-y-3">
+                {weaknesses.filter(w => w.baseline_avg_ms != null).map(w => {
+                  const imp = w.improvement_pct ?? 0
+                  const faster = imp > 1
+                  const slower = imp < -1
+                  return (
+                    <div key={w.rank}>
+                      <div className="flex justify-between text-xs mb-1">
+                        <span className="text-zinc-300">{OP_SYMBOLS[w.op]} {w.band_a_min}–{w.band_a_max}</span>
+                        <span className={faster ? 'text-emerald-400' : slower ? 'text-amber-500' : 'text-zinc-500'}>
+                          {faster ? `↓${Math.round(imp)}%` : slower ? `↑${Math.round(Math.abs(imp))}% slower` : 'flat'}
+                        </span>
+                      </div>
+                      <div className="flex gap-2 items-center text-xs text-zinc-400">
+                        <span>{fmt(w.baseline_avg_ms!)}</span>
+                        <span className="text-zinc-700">→</span>
+                        <span className={faster ? 'text-emerald-400' : slower ? 'text-amber-400' : 'text-zinc-300'}>
+                          {fmt(w.avg_latency_ms)}
+                        </span>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </Card>
+
+          <Card title="Where the Time Goes">
+            {opStats.length === 0 ? (
+              <p className="text-zinc-600 text-sm">No op data yet.</p>
+            ) : (
+              <div className="space-y-2.5">
+                {opStats.map(op => {
+                  const think = op.think_p90_ms ?? 0
+                  const type = op.type_p90_ms ?? 0
+                  const total = Math.max(think + type, 1)
+                  const maxTotal = Math.max(...opStats.map(o => (o.think_p90_ms ?? 0) + (o.type_p90_ms ?? 0)), 1)
+                  const widthPct = (total / maxTotal) * 100
+                  return (
+                    <div key={op.op}>
+                      <div className="flex justify-between text-xs text-zinc-400 mb-0.5">
+                        <span>{OP_LABELS[op.op]}</span>
+                        <span>{fmtMs(think + type)}</span>
+                      </div>
+                      <div className="h-3 bg-zinc-800 rounded overflow-hidden">
+                        <div className="h-full flex" style={{ width: `${widthPct}%` }}>
+                          {think > 0 && (
+                            <div
+                              className="bg-blue-700 h-full"
+                              style={{ width: `${(think / total) * 100}%` }}
+                              title={`Think p90: ${fmtMs(think)}`}
+                            />
+                          )}
+                          {type > 0 && (
+                            <div
+                              className="bg-blue-400 h-full"
+                              style={{ width: `${(type / total) * 100}%` }}
+                              title={`Type p90: ${fmtMs(type)}`}
+                            />
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )
+                })}
+                <div className="flex gap-3 text-xs text-zinc-600 mt-1">
+                  <span className="flex items-center gap-1">
+                    <span className="inline-block w-2.5 h-2.5 bg-blue-700 rounded-sm" /> think p90
+                  </span>
+                  <span className="flex items-center gap-1">
+                    <span className="inline-block w-2.5 h-2.5 bg-blue-400 rounded-sm" /> type p90
+                  </span>
+                </div>
+              </div>
+            )}
+          </Card>
+
+          <Card title="Mis-Entries">
+            {opStats.length === 0 ? (
+              <p className="text-zinc-600 text-sm">No data yet.</p>
+            ) : (
+              <div className="space-y-2.5">
+                {opStats.map(op => {
+                  const pct = op.mis_entry_pct ?? 0
+                  return (
+                    <div key={op.op}>
+                      <div className="flex justify-between text-xs text-zinc-400 mb-0.5">
+                        <span>{OP_LABELS[op.op]}</span>
+                        <span className={pct > 15 ? 'text-amber-400' : 'text-zinc-400'}>{pct.toFixed(1)}%</span>
+                      </div>
+                      <div className="h-2 bg-zinc-800 rounded overflow-hidden">
+                        <div
+                          className={`h-full rounded ${pct > 15 ? 'bg-amber-600' : 'bg-zinc-500'}`}
+                          style={{ width: `${Math.min(pct, 100)}%` }}
+                        />
+                      </div>
+                    </div>
+                  )
+                })}
+                {stats?.mis_entry_pct != null && (
+                  <p className="text-xs text-zinc-500 mt-2">Overall: {stats.mis_entry_pct.toFixed(1)}%</p>
+                )}
+              </div>
+            )}
+          </Card>
+        </div>
+
+        {/* Analytics row 2 */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          <Card title="Improving">
+            {opStats.filter(op => op.early_avg_ms != null && op.current_avg_ms != null).length === 0 ? (
+              <p className="text-zinc-600 text-sm">Needs more sessions to compare early vs recent.</p>
+            ) : (
+              <div className="space-y-3">
+                {opStats
+                  .filter(op => op.early_avg_ms != null && op.current_avg_ms != null)
+                  .map(op => {
+                    const early = op.early_avg_ms!
+                    const current = op.current_avg_ms!
+                    const pct = early > 0 ? ((early - current) / early) * 100 : 0
+                    const improved = pct > 5
+                    const regressed = pct < -5
+                    return (
+                      <div key={op.op}>
+                        <div className="flex justify-between text-xs mb-1">
+                          <span className="text-zinc-300">{OP_LABELS[op.op]}</span>
+                          <span className={improved ? 'text-emerald-400' : regressed ? 'text-amber-500' : 'text-zinc-500'}>
+                            {improved ? `↓${Math.abs(pct).toFixed(0)}%` : regressed ? `↑${Math.abs(pct).toFixed(0)}%` : 'flat'}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2 text-xs">
+                          <span className="text-zinc-500">{fmtMs(early)}</span>
+                          <span className="text-zinc-700">→</span>
+                          <span className={improved ? 'text-emerald-400' : regressed ? 'text-amber-400' : 'text-zinc-300'}>
+                            {fmtMs(current)}
+                          </span>
+                        </div>
+                      </div>
+                    )
+                  })}
+              </div>
+            )}
+          </Card>
+
+          <Card title="Warm-Up">
+            {!stats?.warmup_score_1_3 ? (
+              <p className="text-zinc-600 text-sm">No warmup data yet.</p>
+            ) : (() => {
+              const items = [
+                { label: 'Game 1–3', val: stats.warmup_score_1_3 },
+                { label: 'Game 4–6', val: stats.warmup_score_4_6 },
+                { label: 'Game 7+', val: stats.warmup_score_7p },
+              ].filter(item => item.val != null)
+              const maxVal = Math.max(...items.map(it => it.val ?? 0), 1)
+              return (
+                <div>
+                  <div className="space-y-2">
+                    {items.map(item => (
+                      <div key={item.label}>
+                        <div className="flex justify-between text-xs text-zinc-400 mb-0.5">
+                          <span>{item.label}</span>
+                          <span className="text-white">{(item.val ?? 0).toFixed(0)}</span>
+                        </div>
+                        <div className="h-2 bg-zinc-800 rounded overflow-hidden">
+                          <div
+                            className="h-full bg-indigo-600 rounded"
+                            style={{ width: `${((item.val ?? 0) / maxVal) * 100}%` }}
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                  <p className="text-xs text-zinc-600 mt-2">Avg score by run-of-day</p>
+                </div>
+              )
+            })()}
+          </Card>
+
+          <Card title="Fatigue">
+            {!stats?.fatigue_lat_q1_ms ? (
+              <p className="text-zinc-600 text-sm">No fatigue data yet.</p>
+            ) : (() => {
+              const items = [
+                { label: '0–30s', val: stats.fatigue_lat_q1_ms },
+                { label: '30–60s', val: stats.fatigue_lat_q2_ms },
+                { label: '60–90s', val: stats.fatigue_lat_q3_ms },
+                { label: '90s+', val: stats.fatigue_lat_q4_ms },
+              ].filter(item => item.val != null)
+              const maxVal = Math.max(...items.map(it => it.val ?? 0), 1)
+              return (
+                <div>
+                  <div className="space-y-2">
+                    {items.map(item => (
+                      <div key={item.label}>
+                        <div className="flex justify-between text-xs text-zinc-400 mb-0.5">
+                          <span>{item.label}</span>
+                          <span className="text-white">{fmtMs(item.val ?? 0)}</span>
+                        </div>
+                        <div className="h-2 bg-zinc-800 rounded overflow-hidden">
+                          <div
+                            className={`h-full rounded ${(item.val ?? 0) / maxVal > 0.85 ? 'bg-amber-600' : 'bg-teal-600'}`}
+                            style={{ width: `${((item.val ?? 0) / maxVal) * 100}%` }}
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                  <p className="text-xs text-zinc-600 mt-2">Median latency by game-time bracket</p>
+                </div>
+              )
+            })()}
+          </Card>
+        </div>
+
+        {/* Best game */}
+        {bestProblems.length > 0 && (
+          <Card title={`Best Game · ${stats?.best_score ?? '?'} pts`}>
+            <BestGameChart problems={bestProblems} />
+            <p className="text-xs text-zinc-500 mt-2 text-center">{bestProblems.length} problems solved</p>
+          </Card>
+        )}
+
+        {/* Next session planner */}
+        <Card title="Next Session Plan">
+          <div className="space-y-2">
+            {plannerSteps.map((step, i) => (
+              <div key={i} className="flex items-start gap-3 py-1">
+                <span className="text-zinc-600 text-sm w-5 shrink-0 pt-0.5">{i + 1}.</span>
+                <div className="flex-1 min-w-0">
+                  <span className="text-white text-sm">{step.label}</span>
+                  <span className="text-zinc-500 text-xs ml-2">{step.detail}</span>
+                </div>
+                {step.action && (
+                  <button
+                    onClick={step.action}
+                    className="px-3 py-0.5 rounded text-xs font-mono bg-zinc-700 hover:bg-zinc-600 text-white transition-colors shrink-0"
+                  >
+                    {step.actionLabel}
+                  </button>
+                )}
+              </div>
+            ))}
           </div>
-          {toggleError && (
-            <p className="text-red-400 text-xs mt-1">{toggleError}</p>
-          )}
+        </Card>
+
+        {/* Footer */}
+        <div className="border-t border-zinc-800 pt-4 pb-8">
+          <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+            <div className="text-xs text-zinc-500 flex flex-wrap gap-x-4 gap-y-1">
+              {stats?.problems_played != null && (
+                <span>{stats.problems_played.toLocaleString()} problems solved</span>
+              )}
+              {stats?.total_keystrokes != null && (
+                <span>{stats.total_keystrokes.toLocaleString()} keystrokes</span>
+              )}
+              {stats?.left_out_count != null && stats.left_out_count > 0 && (
+                <span>{stats.left_out_count} quit early</span>
+              )}
+            </div>
+            <div className="flex items-center gap-3 shrink-0">
+              <div>
+                <p className="text-sm text-white">Show on leaderboard</p>
+                {toggleError && <p className="text-red-400 text-xs mt-0.5">{toggleError}</p>}
+              </div>
+              <button
+                onClick={togglePublic}
+                disabled={toggling}
+                className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors disabled:opacity-40 ${
+                  profile.is_public ? 'bg-zinc-200' : 'bg-zinc-700'
+                }`}
+              >
+                <span
+                  className={`inline-block h-4 w-4 rounded-full bg-black transition-transform ${
+                    profile.is_public ? 'translate-x-6' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
+          </div>
         </div>
 
       </main>

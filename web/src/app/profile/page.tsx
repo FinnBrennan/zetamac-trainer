@@ -599,7 +599,7 @@ export default function ProfilePage() {
               <h1 className="text-2xl font-bold truncate">{profile.username}</h1>
               <p className="text-zinc-500 text-sm mt-0.5">
                 {sinceYear ? `Since ${sinceYear}` : ''}
-                {stats ? ` · ${stats.sessions_played} sessions` : ''}
+                {sessions.length > 0 ? ` · ${sessions.length} sessions` : ''}
                 {rank ? ` · #${rank} on the board` : ''}
               </p>
             </div>
@@ -625,23 +625,51 @@ export default function ProfilePage() {
         {/* Stats bar */}
         {stats && (
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-            <StatCard label="Best" value={stats.best_score} />
-            <StatCard label="Ranked Runs" value={stats.sessions_played} />
+            <StatCard label="Best" value={stats.best_score} sub={sessions.length === 1 ? 'today' : undefined} />
+            <StatCard label="Ranked Runs" value={sessions.length} sub={sessions.length < 5 ? `of 5 to unlock stats` : undefined} />
             <StatCard
               label="Form"
               value={stats.form_score != null ? Math.round(stats.form_score) : '—'}
-              sub="5-game median"
+              sub={stats.form_score != null ? '5-game median' : 'after 5 runs'}
             />
             <StatCard
               label="Floor"
               value={stats.floor_score != null ? Math.round(stats.floor_score) : '—'}
-              sub={stats.prev_floor_score != null ? `was ${Math.round(stats.prev_floor_score)}` : 'worst of last 10'}
+              sub={stats.floor_score != null
+                ? (stats.prev_floor_score != null ? `was ${Math.round(stats.prev_floor_score)}` : 'worst of last 10')
+                : 'after 10 runs'}
             />
             <StatCard
               label="On the Table"
               value={stats.points_on_table != null ? `+${stats.points_on_table.toFixed(1)}` : '—'}
-              sub="pts/game potential"
+              sub={stats.points_on_table != null ? 'pts/game potential' : 'after 5 runs'}
             />
+          </div>
+        )}
+
+        {/* Getting started progress (new players only) */}
+        {sessions.length < 5 && (
+          <div className="bg-zinc-900 border border-zinc-800 rounded-lg px-5 py-4 flex items-center gap-4">
+            <div className="flex-1 min-w-0">
+              <p className="text-sm text-white font-semibold mb-2">Getting started</p>
+              <div className="flex gap-1.5 mb-2">
+                {Array.from({ length: 5 }).map((_, i) => (
+                  <div
+                    key={i}
+                    className={`h-1.5 flex-1 rounded-full transition-colors ${i < sessions.length ? 'bg-emerald-500' : 'bg-zinc-700'}`}
+                  />
+                ))}
+              </div>
+              <p className="text-xs text-zinc-500">
+                {5 - sessions.length} more run{5 - sessions.length !== 1 ? 's' : ''} · about {(5 - sessions.length) * 2} min
+              </p>
+            </div>
+            <button
+              onClick={() => router.push('/play')}
+              className="shrink-0 px-4 py-2 rounded font-mono font-bold text-sm text-orange-400 hover:text-orange-300 transition-colors border border-zinc-700 hover:border-zinc-600"
+            >
+              Play run {sessions.length + 1}
+            </button>
           </div>
         )}
 
@@ -668,22 +696,28 @@ export default function ProfilePage() {
               <p className="text-zinc-600 text-sm">No ranked games yet.</p>
             ) : (
               <div className="space-y-1.5">
-                {recentRuns.map(s => (
-                  <div key={s.id} className="flex items-center gap-2 text-sm">
-                    <span className="text-white font-bold w-7 shrink-0">{s.score}</span>
-                    <span className="text-zinc-500 text-xs flex-1 truncate">
-                      {s.started_at
-                        ? new Date(s.started_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
-                        : '—'}
-                    </span>
-                    {s.score === stats?.best_score && (
-                      <span className="text-xs text-amber-400 bg-amber-900/30 px-1.5 py-0.5 rounded shrink-0">BEST</span>
-                    )}
-                    {s.is_clean === false && (
-                      <span className="text-xs text-zinc-500 bg-zinc-800 px-1.5 py-0.5 rounded shrink-0">QUIT</span>
-                    )}
-                  </div>
-                ))}
+                {recentRuns.map(s => {
+                  const d = s.started_at ? new Date(s.started_at) : null
+                  const now = new Date()
+                  const isToday = d ? d.toDateString() === now.toDateString() : false
+                  const timeLabel = d
+                    ? isToday
+                      ? `today ${d.getHours().toString().padStart(2, '0')}:${d.getMinutes().toString().padStart(2, '0')}`
+                      : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+                    : '—'
+                  return (
+                    <div key={s.id} className="flex items-center gap-2 text-sm">
+                      <span className="text-zinc-500 text-xs flex-1 truncate">{timeLabel}</span>
+                      <span className="text-white font-bold w-7 text-right shrink-0">{s.score}</span>
+                      {s.score === stats?.best_score && (
+                        <span className="text-xs text-emerald-300 bg-emerald-900/40 px-1.5 py-0.5 rounded shrink-0">BEST</span>
+                      )}
+                      {s.is_clean === false && (
+                        <span className="text-xs text-zinc-500 bg-zinc-800 px-1.5 py-0.5 rounded shrink-0">quit</span>
+                      )}
+                    </div>
+                  )
+                })}
               </div>
             )}
           </Card>

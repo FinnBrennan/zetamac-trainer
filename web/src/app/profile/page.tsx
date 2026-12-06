@@ -178,7 +178,7 @@ function StatCard({ label, value, sub }: { label: string; value: string | number
   )
 }
 
-function ScoreHistoryChart({ sessions }: { sessions: SessionRow[] }) {
+function ScoreHistoryChart({ sessions, bestScore }: { sessions: SessionRow[], bestScore?: number }) {
   const sorted = [...sessions]
     .filter(s => s.started_at)
     .sort((a, b) => a.started_at!.localeCompare(b.started_at!))
@@ -187,7 +187,7 @@ function ScoreHistoryChart({ sessions }: { sessions: SessionRow[] }) {
     return <p className="text-zinc-600 text-sm py-8 text-center">Chart appears after your second ranked game.</p>
   }
 
-  const W = 580, H = 200
+  const W = 580, H = 210
   const padL = 40, padR = 16, padT = 16, padB = 32
   const plotW = W - padL - padR
   const plotH = H - padT - padB
@@ -205,6 +205,7 @@ function ScoreHistoryChart({ sessions }: { sessions: SessionRow[] }) {
   const toX = (ts: number) => padL + ((ts - minTs) / tsRange) * plotW
   const toY = (s: number) => padT + plotH - ((s - minScore) / scoreRange) * plotH
 
+  // Rolling 5-game median form line (clean sessions only)
   const cleanSorted = sorted.filter(s => s.is_clean === true)
   const cleanMedians = rollingMedian(cleanSorted.map(s => s.score), 5)
   const formPath = cleanSorted.length > 1
@@ -215,19 +216,54 @@ function ScoreHistoryChart({ sessions }: { sessions: SessionRow[] }) {
       }).join(' ')
     : null
 
+  // Linear regression trend line over all sessions (index-based x)
+  const n = sorted.length
+  const sumX = (n * (n - 1)) / 2
+  const sumX2 = (n * (n - 1) * (2 * n - 1)) / 6
+  const sumY = scores.reduce((a, b) => a + b, 0)
+  const sumXY = scores.reduce((a, s, i) => a + i * s, 0)
+  const denom = n * sumX2 - sumX * sumX
+  const slope = denom !== 0 ? (n * sumXY - sumX * sumY) / denom : 0
+  const intercept = (sumY - slope * sumX) / n
+  const trendY0 = Math.max(padT, Math.min(padT + plotH, toY(intercept)))
+  const trendYn = Math.max(padT, Math.min(padT + plotH, toY(slope * (n - 1) + intercept)))
+  const improving = slope > 0
+
+  // Best score: vertical line at the last time best score was achieved
+  const bestSession = bestScore != null
+    ? [...sorted].reverse().find(s => s.score === bestScore)
+    : null
+  const bestX = bestSession ? toX(new Date(bestSession.started_at!).getTime()) : null
+
   const fmtDate = (ts: number) =>
     new Date(ts).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
   const yTicks = [minScore, Math.round((minScore + maxScore) / 2), maxScore]
 
   return (
     <svg viewBox={`0 0 ${W} ${H}`} className="w-full">
+      {/* Grid lines */}
       {yTicks.map(v => (
         <line key={v} x1={padL} y1={toY(v)} x2={W - padR} y2={toY(v)} stroke="#27272a" strokeWidth="1" />
       ))}
+      {/* Y labels */}
       {yTicks.map(v => (
         <text key={v} x={padL - 6} y={toY(v) + 4} fill="#52525b" fontSize="9" textAnchor="end" fontFamily="monospace">{v}</text>
       ))}
-      <line x1={padL} y1={toY(maxScore)} x2={W - padR} y2={toY(maxScore)} stroke="#3f3f46" strokeWidth="1" strokeDasharray="4,3" />
+      {/* Best score: vertical dashed line */}
+      {bestX != null && (
+        <>
+          <line x1={bestX} y1={padT} x2={bestX} y2={padT + plotH} stroke="#fbbf24" strokeWidth="1" strokeDasharray="4,3" opacity="0.7" />
+          <text x={bestX + 3} y={padT + 10} fill="#fbbf24" fontSize="8" fontFamily="monospace" opacity="0.9">best</text>
+        </>
+      )}
+      {/* Trend line */}
+      <line
+        x1={toX(minTs).toFixed(1)} y1={trendY0.toFixed(1)}
+        x2={toX(maxTs).toFixed(1)} y2={trendYn.toFixed(1)}
+        stroke={improving ? '#34d399' : '#f87171'}
+        strokeWidth="1.5" strokeDasharray="5,4" opacity="0.65"
+      />
+      {/* Raw session line */}
       <path
         d={sorted.map((s, i) => {
           const x = toX(new Date(s.started_at!).getTime())
@@ -236,27 +272,31 @@ function ScoreHistoryChart({ sessions }: { sessions: SessionRow[] }) {
         }).join(' ')}
         fill="none" stroke="#3f3f46" strokeWidth="1.5" strokeLinejoin="round" strokeLinecap="round"
       />
+      {/* Form line (rolling 5-median of clean sessions) */}
       {formPath && (
-        <path d={formPath} fill="none" stroke="#60a5fa" strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" />
+        <path d={formPath} fill="none" stroke="#60a5fa" strokeWidth="2.5" strokeLinejoin="round" strokeLinecap="round" />
       )}
+      {/* Session dots: clean = white filled, quit = orange hollow */}
       {sorted.map((s, i) => {
         const x = toX(new Date(s.started_at!).getTime())
         const y = toY(s.score)
-        const clean = s.is_clean !== false
-        return clean ? (
+        if (s.is_clean === false) {
+          return (
+            <circle key={i} cx={x} cy={y} r="3.5" fill="transparent" stroke="#f97316" strokeWidth="1.5" />
+          )
+        }
+        return (
           <circle key={i} cx={x} cy={y} r="3" fill="#e4e4e7" />
-        ) : (
-          <circle key={i} cx={x} cy={y} r="3" fill="#09090b" stroke="#52525b" strokeWidth="1.5" />
         )
       })}
+      {/* X axis labels */}
       <text x={padL} y={H - 8} fill="#52525b" fontSize="9" textAnchor="start" fontFamily="monospace">{fmtDate(minTs)}</text>
       <text x={W - padR} y={H - 8} fill="#52525b" fontSize="9" textAnchor="end" fontFamily="monospace">{fmtDate(maxTs)}</text>
-      {formPath && (
-        <>
-          <line x1={W - padR - 56} y1={padT + 8} x2={W - padR - 42} y2={padT + 8} stroke="#60a5fa" strokeWidth="2" />
-          <text x={W - padR - 38} y={padT + 12} fill="#60a5fa" fontSize="9" fontFamily="monospace">form</text>
-        </>
-      )}
+      {/* Legend */}
+      <line x1={padL} y1={padT + 8} x2={padL + 14} y2={padT + 8} stroke="#60a5fa" strokeWidth="2.5" />
+      <text x={padL + 18} y={padT + 12} fill="#60a5fa" fontSize="9" fontFamily="monospace">form</text>
+      <line x1={padL + 54} y1={padT + 8} x2={padL + 68} y2={padT + 8} stroke={improving ? '#34d399' : '#f87171'} strokeWidth="1.5" strokeDasharray="4,3" />
+      <text x={padL + 72} y={padT + 12} fill={improving ? '#34d399' : '#f87171'} fontSize="9" fontFamily="monospace">trend</text>
     </svg>
   )
 }
@@ -275,40 +315,44 @@ function WeakSpotsHeatmap({ grid }: { grid: GridCell[] }) {
 
   return (
     <div>
-      <div className="overflow-x-auto">
-        <table className="text-xs font-mono border-collapse">
-          <thead>
-            <tr>
-              <th className="w-7 pb-1" />
-              {GRID_OPS.map(op => (
-                <th key={op} className="text-zinc-400 pb-1.5 w-14 text-center font-normal text-sm">
-                  {OP_SYMBOLS[op]}
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
+      {/* ops as rows, numbers 2-12 as columns — fills the box horizontally */}
+      <table className="w-full text-xs font-mono border-collapse">
+        <thead>
+          <tr>
+            <th className="w-8 pb-1" />
             {NUMBERS.map(n => (
-              <tr key={n}>
-                <td className="text-zinc-500 pr-2 text-right py-0.5">{n}</td>
-                {GRID_OPS.map(op => {
-                  const cell = cellMap.get(`${op}-${n}`)
-                  return (
-                    <td
-                      key={op}
-                      className={`text-center py-1 px-0.5 cursor-default select-none rounded-sm transition-opacity ${latencyBg(cell?.avg_latency_ms)}`}
-                      title={cell ? `${OP_LABELS[op]} ${n}: ${fmt(cell.avg_latency_ms)} (n=${cell.sample_count})` : 'No data'}
-                      onMouseEnter={() => { if (cell) setHovered(cell) }}
-                      onMouseLeave={() => setHovered(null)}
-                    >
-                      {cell ? fmtMs(cell.avg_latency_ms) : <span className="opacity-20">·</span>}
-                    </td>
-                  )
-                })}
-              </tr>
+              <th key={n} className="text-zinc-500 pb-1 font-normal text-center">{n}</th>
             ))}
-          </tbody>
-        </table>
+          </tr>
+        </thead>
+        <tbody>
+          {GRID_OPS.map(op => (
+            <tr key={op}>
+              <td className="text-zinc-400 pr-2 py-0.5 font-bold text-sm text-center">{OP_SYMBOLS[op]}</td>
+              {NUMBERS.map(n => {
+                const cell = cellMap.get(`${op}-${n}`)
+                return (
+                  <td
+                    key={n}
+                    className={`py-1.5 text-center cursor-default select-none rounded-sm ${latencyBg(cell?.avg_latency_ms)}`}
+                    title={cell ? `${OP_LABELS[op]} ${n}: ${fmt(cell.avg_latency_ms)} (n=${cell.sample_count})` : 'No data'}
+                    onMouseEnter={() => { if (cell) setHovered(cell) }}
+                    onMouseLeave={() => setHovered(null)}
+                  >
+                    {cell ? fmtMs(cell.avg_latency_ms) : <span className="opacity-20">·</span>}
+                  </td>
+                )
+              })}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {/* Color scale legend */}
+      <div className="flex gap-3 mt-3 text-xs text-zinc-500">
+        <span className="flex items-center gap-1"><span className="inline-block w-3 h-3 rounded-sm bg-emerald-700" /> &lt;1.5s</span>
+        <span className="flex items-center gap-1"><span className="inline-block w-3 h-3 rounded-sm bg-yellow-700" /> &lt;2.5s</span>
+        <span className="flex items-center gap-1"><span className="inline-block w-3 h-3 rounded-sm bg-amber-700" /> &lt;4s</span>
+        <span className="flex items-center gap-1"><span className="inline-block w-3 h-3 rounded-sm bg-red-800" /> 4s+</span>
       </div>
       {hovered && (hovered.carry_avg_ms != null || hovered.no_carry_avg_ms != null) && (
         <div className="mt-2 text-xs text-zinc-400 bg-zinc-800 rounded px-3 py-2">
@@ -605,7 +649,7 @@ export default function ProfilePage() {
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
           <div className="lg:col-span-2">
             <Card title="Score History">
-              <ScoreHistoryChart sessions={sessions} />
+              <ScoreHistoryChart sessions={sessions} bestScore={stats?.best_score} />
               <div className="mt-2 flex gap-4 text-xs text-zinc-500">
                 <span className="flex items-center gap-1.5">
                   <span className="inline-block w-2.5 h-2.5 rounded-full bg-zinc-200" /> clean

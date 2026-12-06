@@ -109,7 +109,7 @@ async def _backfill_user(
             logger.warning("is_clean update failed for session %s", s["id"])
         try:
             await _write_is_clean_to_pg(conn, duck, str(s["id"]))
-        except Exception:
+        except (psycopg.Error, duckdb.Error, OSError):
             logger.warning("is_clean pg write-back failed for session %s", s["id"])
 
     mark_backfilled(duck, user_id)
@@ -187,7 +187,7 @@ async def _ingest_session(
         logger.warning("is_clean update failed for session %s", session_id)
     try:
         await _write_is_clean_to_pg(conn, duck, session_id)
-    except Exception:
+    except (psycopg.Error, duckdb.Error, OSError):
         logger.warning("is_clean pg write-back failed for session %s", session_id)
 
     logger.info(

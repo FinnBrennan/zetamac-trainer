@@ -27,6 +27,7 @@ def _session(sid=SID):
         "seed": 1,
         "app_version": "0.1.0",
         "settings": {},
+        "is_clean": True,
     }
 
 
@@ -190,3 +191,14 @@ class TestBuildOpStats:
         add_rows = [r for r in result if r["op"] == "add"]
         # No clean add problems, so add should not appear
         assert len(add_rows) == 0
+
+
+# ---------------------------------------------------------------------------
+# Regression: unassessed (is_clean NULL) sessions are not treated as clean
+# ---------------------------------------------------------------------------
+
+def test_unassessed_session_excluded_from_op_stats(duck):
+    unassessed = "ffffffff-2222-0000-0000-000000000066"
+    write_session(duck, {**_session(sid=unassessed), "is_clean": None})
+    write_problems(duck, [_problem(60000 + i, i, sid=unassessed) for i in range(8)], 120)
+    assert build_op_stats(duck, USER) == []

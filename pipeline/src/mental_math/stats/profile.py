@@ -104,29 +104,39 @@ class ProfileStats:
     points_on_table: float | None     # extra pts/game if hitting target_ms speed
 
 
-def build_profile_stats(duck: duckdb.DuckDBPyConnection, user_id: str) -> ProfileStats | None:
+def build_profile_stats(
+    duck: duckdb.DuckDBPyConnection,
+    user_id: str,
+    tz: str = "UTC",
+) -> ProfileStats | None:
     """Compute profile stats from DuckDB for the given user.
 
-    Returns None if the user has no ranked clean sessions.
+    `tz` is the IANA zone used to decide which calendar day a run belongs to
+    (warm-up stats). It must be the player's zone, not the host machine's.
+
+    Returns None if the user has no ranked runs.
     """
     # Overall ranked session stats
+    # sessions_played counts clean ranked runs. best/avg cover every ranked run, the same
+    # population the leaderboard ranks, so the profile and the board agree on "best".
     session_stats = duck.execute(
         """
         SELECT
-            count(*)                    AS sessions_played,
+            (SELECT count(*) FROM sessions
+              WHERE user_id = ? AND mode = 'ranked' AND is_clean = true) AS sessions_played,
             max(score)                  AS best_score,
             avg(score)                  AS avg_score
         FROM sessions
-        WHERE user_id = ? AND mode = 'ranked' AND is_clean = true
+        WHERE user_id = ? AND mode = 'ranked'
         """,
-        [user_id],
+        [user_id, user_id],
     ).fetchone()
 
-    if not session_stats or session_stats[0] == 0:
+    if not session_stats or session_stats[1] is None:
         return None
 
-    sessions_played = int(session_stats[0])
-    best_score      = int(session_stats[1]) if session_stats[1] is not None else 0
+    sessions_played = int(session_stats[0] or 0)
+    best_score      = int(session_stats[1])
     avg_score       = float(session_stats[2]) if session_stats[2] is not None else 0.0
 
     # Ranked clean problems — geometric mean latency and total count
@@ -234,7 +244,7 @@ def build_profile_stats(duck: duckdb.DuckDBPyConnection, user_id: str) -> Profil
         WITH day_ranks AS (
             SELECT score,
                    ROW_NUMBER() OVER (
-                       PARTITION BY date_trunc('day', started_at)
+                       PARTITION BY date_trunc('day', timezone(?, started_at))
                        ORDER BY started_at
                    ) AS day_rank
             FROM sessions
@@ -246,7 +256,7 @@ def build_profile_stats(duck: duckdb.DuckDBPyConnection, user_id: str) -> Profil
             avg(CASE WHEN day_rank >= 7 THEN score END)
         FROM day_ranks
         """,
-        [user_id],
+        [tz, user_id],
     ).fetchone()
     warmup_score_1_3 = round(float(warmup_row[0]), 1) if warmup_row and warmup_row[0] is not None else None
     warmup_score_4_6 = round(float(warmup_row[1]), 1) if warmup_row and warmup_row[1] is not None else None
@@ -284,7 +294,9 @@ def build_profile_stats(duck: duckdb.DuckDBPyConnection, user_id: str) -> Profil
         WHERE p.user_id = ?
           AND s.mode = 'ranked'
           AND s.is_clean = true
+          AND p.solved_ms IS NOT NULL
           AND p.latency_ms BETWEEN 300 AND 15000
+          AND COALESCE(p.n_blur, 0) = 0
         """,
         [user_id],
     ).fetchone()
@@ -318,8 +330,8 @@ def build_profile_stats(duck: duckdb.DuckDBPyConnection, user_id: str) -> Profil
     best_sid_row = duck.execute(
         """
         SELECT id FROM sessions
-        WHERE user_id = ? AND mode = 'ranked' AND is_clean = true
-        ORDER BY score DESC
+        WHERE user_id = ? AND mode = 'ranked'
+        ORDER BY score DESC, started_at DESC
         LIMIT 1
         """,
         [user_id],
@@ -365,12 +377,19 @@ async def upsert_profile_stats(
     duck: duckdb.DuckDBPyConnection,
     pg_conn: psycopg.AsyncConnection,
     user_id: str,
+    tz: str | None = None,
 ) -> bool:
     """Compute and write profile stats for user_id to Postgres.
 
+    `tz` defaults to the player's profiles.timezone (UTC if unset).
     Returns True if a row was upserted, False if no data existed.
     """
-    stats = build_profile_stats(duck, user_id)
+    if tz is None:
+        async with pg_conn.cursor() as cur:
+            await cur.execute("SELECT timezone FROM public.profiles WHERE id = %s", (user_id,))
+            row = await cur.fetchone()
+        tz = (row[0] if row and row[0] else None) or "UTC"
+    stats = build_profile_stats(duck, user_id, tz=tz)
     if stats is None:
         logger.debug("no profile stats for user %s (no ranked clean sessions)", user_id)
         return False

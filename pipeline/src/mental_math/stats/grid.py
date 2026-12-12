@@ -58,7 +58,7 @@ def build_number_grid_stats(
         WHERE p.user_id = ?
           AND p.op = 'mul'
           AND s.mode = 'ranked'
-          AND COALESCE(s.is_clean, true) = true
+          AND s.is_clean = true
           AND p.latency_ms BETWEEN 300 AND 15000
           AND COALESCE(p.n_blur, 0) = 0
           AND p.a BETWEEN 2 AND 12
@@ -95,7 +95,7 @@ def build_number_grid_stats(
         WHERE p.user_id = ?
           AND p.op = 'add'
           AND s.mode = 'ranked'
-          AND COALESCE(s.is_clean, true) = true
+          AND s.is_clean = true
           AND p.latency_ms BETWEEN 300 AND 15000
           AND COALESCE(p.n_blur, 0) = 0
           AND p.b BETWEEN 2 AND 12
@@ -139,7 +139,7 @@ def build_number_grid_stats(
         WHERE p.user_id = ?
           AND p.op = 'sub'
           AND s.mode = 'ranked'
-          AND COALESCE(s.is_clean, true) = true
+          AND s.is_clean = true
           AND p.latency_ms BETWEEN 300 AND 15000
           AND COALESCE(p.n_blur, 0) = 0
           AND p.b BETWEEN 2 AND 12
@@ -179,7 +179,7 @@ def build_number_grid_stats(
         WHERE p.user_id = ?
           AND p.op = 'div'
           AND s.mode = 'ranked'
-          AND COALESCE(s.is_clean, true) = true
+          AND s.is_clean = true
           AND p.latency_ms BETWEEN 300 AND 15000
           AND COALESCE(p.n_blur, 0) = 0
           AND p.b BETWEEN 2 AND 12

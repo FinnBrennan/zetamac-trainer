@@ -65,7 +65,7 @@ def compute_baseline(
             JOIN problems p ON p.session_id = s.id
             WHERE s.user_id = ?
               AND s.mode = 'ranked'
-              AND COALESCE(s.is_clean, true) = true
+              AND s.is_clean = true
               AND p.solved = true
             GROUP BY s.id
         )

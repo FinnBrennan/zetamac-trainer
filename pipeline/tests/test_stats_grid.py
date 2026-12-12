@@ -27,6 +27,7 @@ def _session(sid=SID, is_clean=True):
         "seed": 1,
         "app_version": "0.1.0",
         "settings": {},
+        "is_clean": is_clean,
     }
 
 
@@ -158,3 +159,16 @@ class TestBuildNumberGridStats:
         assert "number" in cell
         assert "avg_latency_ms" in cell
         assert "sample_count" in cell
+
+
+# ---------------------------------------------------------------------------
+# Regression: a session that was never assessed (is_clean NULL) is not "clean"
+# ---------------------------------------------------------------------------
+
+def test_unassessed_session_excluded_from_grid(duck):
+    unassessed = "ffffffff-2222-0000-0000-000000000055"
+    write_session(duck, _session(sid=unassessed, is_clean=None))
+    write_problems(duck, [_problem(70000 + i, i, "mul", 3, 7, 21, 1500, sid=unassessed)
+                          for i in range(5)], 120)
+    rows = build_number_grid_stats(duck, USER)
+    assert not any(r["op"] == "mul" and r["number"] == 3 for r in rows)

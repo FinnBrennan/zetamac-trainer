@@ -63,7 +63,7 @@ def build_op_stats(
         JOIN sessions s ON s.id = p.session_id
         WHERE p.user_id = ?
           AND s.mode = 'ranked'
-          AND COALESCE(s.is_clean, true) = true
+          AND s.is_clean = true
           AND p.latency_ms BETWEEN 300 AND 15000
           AND COALESCE(p.n_blur, 0) = 0
           AND p.solved = true
@@ -79,7 +79,7 @@ def build_op_stats(
     session_ids = duck.execute(
         """
         SELECT id FROM sessions
-        WHERE user_id = ? AND mode = 'ranked' AND COALESCE(is_clean, true) = true
+        WHERE user_id = ? AND mode = 'ranked' AND is_clean = true
         ORDER BY started_at
         """,
         [user_id],
@@ -95,7 +95,7 @@ def build_op_stats(
         JOIN sessions s ON s.id = p.session_id
         WHERE p.user_id = ?
           AND s.mode = 'ranked'
-          AND COALESCE(s.is_clean, true) = true
+          AND s.is_clean = true
           AND p.latency_ms BETWEEN 300 AND 15000
           AND COALESCE(p.n_blur, 0) = 0
           AND p.solved = true
@@ -111,7 +111,7 @@ def build_op_stats(
         JOIN sessions s ON s.id = p.session_id
         WHERE p.user_id = ?
           AND s.mode = 'ranked'
-          AND COALESCE(s.is_clean, true) = true
+          AND s.is_clean = true
           AND p.latency_ms BETWEEN 300 AND 15000
           AND COALESCE(p.n_blur, 0) = 0
           AND p.solved = true

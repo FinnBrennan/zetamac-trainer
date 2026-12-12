@@ -418,3 +418,25 @@ class TestReconcile:
 
         count = duck.execute("SELECT count(*) FROM sessions WHERE id = ?", [SID1]).fetchone()[0]
         assert count == 0
+
+
+# ---------------------------------------------------------------------------
+# Regression: is_clean write-back must use psycopg's %s placeholders.
+# The old "$1/$2" form raised "query has 0 placeholders" on every session.
+# ---------------------------------------------------------------------------
+
+def test_is_clean_writeback_uses_psycopg_placeholders():
+    from mental_math.ingest.listener import _write_is_clean_to_pg
+    from mental_math.ingest.store import ensure_schema, write_session
+    duck = duckdb.connect(":memory:")
+    ensure_schema(duck)
+    write_session(duck, {
+        "id": SID1, "user_id": "u", "mode": "ranked", "ruleset": "x", "score": 5,
+        "duration_s": 120, "started_at": None, "seed": 1, "app_version": "0",
+        "settings": {}, "is_clean": True,
+    })
+    conn = AsyncMock()
+    asyncio.run(_write_is_clean_to_pg(conn, duck, SID1))
+    sql, params = conn.execute.call_args.args[0], conn.execute.call_args.args[1]
+    assert "%s" in sql and "$1" not in sql
+    assert list(params) == [True, SID1]

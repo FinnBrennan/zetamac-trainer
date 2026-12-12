@@ -161,12 +161,14 @@ def write_session(
 ) -> None:
     settings = session.get("settings")
     client_meta = session.get("client_meta")
+    # is_clean is normally computed by update_session_is_clean after problems are written.
+    # Persist it only when the caller already knows it (None = not yet assessed).
     duck.execute(
         """
         INSERT INTO sessions
             (id, user_id, mode, ruleset, score, duration_s,
-             started_at, seed, app_version, settings, client_meta)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             started_at, seed, app_version, settings, client_meta, is_clean)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (id) DO NOTHING
         """,
         [
@@ -181,6 +183,7 @@ def write_session(
             session.get("app_version"),
             json.dumps(settings) if settings is not None else None,
             json.dumps(client_meta) if client_meta is not None else None,
+            session.get("is_clean"),
         ],
     )
 
@@ -193,6 +196,61 @@ def _compute_carry(op: str, a: int, b: int, answer: int) -> bool | None:
     return None
 
 
+def derive_problem_fields(p: dict[str, Any], duration_s: int) -> dict[str, Any]:
+    """Every DuckDB problem column derived from a raw Postgres problem row.
+
+    Single source of truth for ingest AND rebuild, so legacy rows can be refreshed with
+    exactly the same rules as new ones.
+    """
+    ks_raw: list[dict] = p.get("keystrokes") or []
+    if isinstance(ks_raw, str):
+        ks_raw = json.loads(ks_raw)
+
+    # count only keydown events (or events with no type, for older data)
+    n_ks = sum(1 for k in ks_raw if k.get("event_type") == "keydown" or k.get("event_type") is None)
+    n_bs = sum(1 for k in ks_raw if k.get("is_backspace"))
+    n_blur = sum(1 for k in ks_raw if k.get("event_type") == "blur")
+    had_paste = any(k.get("normalized_key") == "paste" for k in ks_raw)
+    solved = p["solved_ms"] is not None
+    session_pct = (
+        min(1.0, round(p["shown_ms"] / (duration_s * 1000), 4))
+        if duration_s > 0 else None
+    )
+    answer_digits = len(str(abs(p["answer"])))
+
+    # think_ms: delta_from_question_start_ms of first keydown
+    kd_events = [k for k in ks_raw if k.get("event_type") == "keydown"]
+    think_ms: int | None = None
+    type_ms: int | None = None
+    if kd_events:
+        first_delta = kd_events[0].get("delta_from_question_start_ms")
+        last_delta  = kd_events[-1].get("delta_from_question_start_ms")
+        if first_delta is not None:
+            think_ms = int(first_delta)
+        if first_delta is not None and last_delta is not None and len(kd_events) > 1:
+            type_ms = int(last_delta - first_delta)
+
+    # mis_entry: more keydown strokes than answer digits (a correction adds keydowns)
+    mis_entry = (n_ks > answer_digits) if n_ks > 0 else None
+    carry = _compute_carry(p["op"], p["a"], p["b"], p["answer"])
+
+    return {
+        "latency_ms": p.get("latency_ms"),
+        "solved": solved,
+        "session_pct": session_pct,
+        "answer_digits": answer_digits,
+        "n_keystrokes": n_ks,
+        "n_backspace": n_bs,
+        "n_blur": n_blur,
+        "had_paste": had_paste,
+        "think_ms": think_ms,
+        "type_ms": type_ms,
+        "mis_entry": mis_entry,
+        "carry": carry,
+        "_keystrokes": ks_raw,
+    }
+
+
 def write_problems(
     duck: duckdb.DuckDBPyConnection,
     problems: list[dict[str, Any]],
@@ -202,39 +260,8 @@ def write_problems(
     all_keystrokes: list[tuple] = []
 
     for p in problems:
-        ks_raw: list[dict] = p.get("keystrokes") or []
-        if isinstance(ks_raw, str):
-            ks_raw = json.loads(ks_raw)
-
-        # count only keydown events (or events with no type, for older data)
-        n_ks = sum(1 for k in ks_raw if k.get("event_type") == "keydown" or k.get("event_type") is None)
-        n_bs = sum(1 for k in ks_raw if k.get("is_backspace"))
-        n_blur = sum(1 for k in ks_raw if k.get("event_type") == "blur")
-        had_paste = any(k.get("normalized_key") == "paste" for k in ks_raw)
-        solved = p["solved_ms"] is not None
-        session_pct = (
-            min(1.0, round(p["shown_ms"] / (duration_s * 1000), 4))
-            if duration_s > 0 else None
-        )
-        answer_digits = len(str(abs(p["answer"])))
-
-        # think_ms: delta_from_question_start_ms of first keydown
-        kd_events = [k for k in ks_raw if k.get("event_type") == "keydown"]
-        think_ms: int | None = None
-        type_ms: int | None = None
-        if kd_events:
-            first_delta = kd_events[0].get("delta_from_question_start_ms")
-            last_delta  = kd_events[-1].get("delta_from_question_start_ms")
-            if first_delta is not None:
-                think_ms = int(first_delta)
-            if first_delta is not None and last_delta is not None and len(kd_events) > 1:
-                type_ms = int(last_delta - first_delta)
-
-        # mis_entry: more keydown strokes than answer digits (backspaces not logged)
-        mis_entry = (n_ks > answer_digits) if n_ks > 0 else None
-
-        carry = _compute_carry(p["op"], p["a"], p["b"], p["answer"])
-
+        f = derive_problem_fields(p, duration_s)
+        ks_raw = f.pop("_keystrokes")
         rows.append((
             p["id"],
             str(p["session_id"]),
@@ -246,18 +273,18 @@ def write_problems(
             p["answer"],
             p["shown_ms"],
             p["solved_ms"],
-            p.get("latency_ms"),
-            solved,
-            session_pct,
-            answer_digits,
-            n_ks,
-            n_bs,
-            n_blur,
-            had_paste,
-            think_ms,
-            type_ms,
-            mis_entry,
-            carry,
+            f["latency_ms"],
+            f["solved"],
+            f["session_pct"],
+            f["answer_digits"],
+            f["n_keystrokes"],
+            f["n_backspace"],
+            f["n_blur"],
+            f["had_paste"],
+            f["think_ms"],
+            f["type_ms"],
+            f["mis_entry"],
+            f["carry"],
         ))
 
         for k in ks_raw:

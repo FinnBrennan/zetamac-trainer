@@ -38,15 +38,18 @@ def _clean_latencies(df: pd.DataFrame) -> pd.DataFrame:
     Drops:
       - latency_ms < 300 (bot-speed / data error)
       - problems with n_blur > 0 (tab-switch during solve)
-      - problems from sessions where is_clean = False (abandoned runs)
+      - problems from sessions not flagged is_clean = True (abandoned runs and unassessed sessions)
     Caps:
       - latency_ms > LATENCY_CAP_MS is winsorised to LATENCY_CAP_MS (slow → still counts)
     """
     keep = (
         (df["latency_ms"] >= 300)
         & (df.get("n_blur", pd.Series(0, index=df.index)).fillna(0) == 0)
-        & (df.get("is_clean", pd.Series(True, index=df.index)).fillna(True) != False)
     )
+    # Only sessions positively flagged clean count. Null means not yet assessed, so it is
+    # excluded rather than silently treated as clean. No column means no session info given.
+    if "is_clean" in df.columns:
+        keep &= df["is_clean"].fillna(False).astype(bool)
     df = df[keep].copy()
     df["latency_ms"] = df["latency_ms"].clip(upper=LATENCY_CAP_MS)
     return df
@@ -111,7 +114,7 @@ def compute_latency_bands(
         f"""
         SELECT p.op, p.a, p.b, p.answer, p.latency_ms, s.started_at,
                COALESCE(p.n_blur, 0)   AS n_blur,
-               COALESCE(s.is_clean, true) AS is_clean,
+               s.is_clean AS is_clean,
                COALESCE(p.mis_entry, false) AS mis_entry
         FROM   problems p
         JOIN   sessions s ON p.session_id = s.id

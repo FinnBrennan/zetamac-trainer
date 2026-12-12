@@ -8,6 +8,6 @@ COPY pyproject.toml uv.lock README.md ./
 COPY src/ src/
 RUN uv sync --no-dev --frozen
 
-ENV DUCKDB_PATH=/data/mental_math.duckdb
+ENV DUCKDB_PATH=/tmp/mental_math.duckdb
 
-CMD [".venv/bin/python", "-m", "mental_math.ingest"]
+CMD [".venv/bin/python", "-m", "mental_math.ingest.listener"]

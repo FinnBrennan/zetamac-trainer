@@ -70,8 +70,8 @@ async def _write_is_clean_to_pg(
     ).fetchone()
     if row is not None:
         await conn.execute(
-            "UPDATE public.sessions SET is_clean = $1 WHERE id = $2",
-            [row[0], session_id],
+            "UPDATE public.sessions SET is_clean = %s WHERE id = %s",
+            (row[0], session_id),
         )
 
 

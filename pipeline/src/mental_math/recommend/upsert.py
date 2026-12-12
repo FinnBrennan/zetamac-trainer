@@ -74,9 +74,12 @@ def _compute_improvement(
                    row_number() OVER (
                        PARTITION BY op, band_a_min, band_b_min
                        ORDER BY
-                           -- prefer snapshots ≥7 days old; among those, pick most recent
+                           -- prefer snapshots >= 7 days old (group 0); among those, the most recent.
+                           -- Fallback (group 1): the oldest available snapshot, as documented above.
                            CASE WHEN computed_at <= now() - interval '7 days' THEN 0 ELSE 1 END,
-                           computed_at DESC
+                           CASE WHEN computed_at <= now() - interval '7 days'
+                                THEN -epoch(computed_at)
+                                ELSE  epoch(computed_at) END
                    ) AS rn
             FROM band_history
             WHERE user_id = ?

@@ -18,7 +18,7 @@ def _session(sid=SID):
     return {
         "id": sid, "user_id": USER, "mode": "ranked", "ruleset": "default_v1",
         "score": 10, "duration_s": 120, "started_at": None,
-        "seed": 1, "app_version": "0.1.0", "settings": {},
+        "seed": 1, "app_version": "0.1.0", "settings": {}, "is_clean": True,
     }
 
 
@@ -226,3 +226,45 @@ def test_band_history_snapshot_grows_each_run(duck):
         "SELECT count(*) FROM band_history WHERE user_id = ?", [USER]
     ).fetchone()[0]
     assert count == 2
+
+
+# ---------------------------------------------------------------------------
+# Regression: drill baseline falls back to the OLDEST snapshot (as documented),
+# not the most recent one, which made every drill look "flat".
+# ---------------------------------------------------------------------------
+
+def _snapshot(duck, avg, age_delta):
+    duck.execute(
+        """INSERT INTO band_history (user_id, op, band_a_min, band_b_min,
+                                     avg_latency_ms, sample_count, computed_at)
+           VALUES (?, 'mul', 11, 12, ?, 5, now() - ?::INTERVAL)""",
+        [USER, avg, age_delta],
+    )
+
+
+def _current_band(avg):
+    import pandas as pd
+    return pd.DataFrame([{"op": "mul", "band_a_min": 11, "band_b_min": 12, "avg_latency_ms": avg}])
+
+
+def test_baseline_fallback_is_oldest_snapshot_when_none_is_a_week_old():
+    from mental_math.recommend.upsert import _compute_improvement
+    duck = duckdb.connect(":memory:")
+    ensure_schema(duck)
+    _snapshot(duck, 2000.0, "2 hours")   # oldest
+    _snapshot(duck, 1500.0, "1 hour")    # most recent
+    imp = _compute_improvement(duck, USER, _current_band(1500.0))
+    baseline_avg = imp[("mul", 11, 12)][1]
+    assert baseline_avg == pytest.approx(2000.0, abs=0.5)
+    assert imp[("mul", 11, 12)][0] == pytest.approx(25.0, abs=0.1)  # (2000-1500)/2000
+
+
+def test_baseline_prefers_most_recent_snapshot_at_least_seven_days_old():
+    from mental_math.recommend.upsert import _compute_improvement
+    duck = duckdb.connect(":memory:")
+    ensure_schema(duck)
+    _snapshot(duck, 3000.0, "10 days")  # old, eligible
+    _snapshot(duck, 2500.0, "8 days")   # old, eligible and more recent: wins
+    _snapshot(duck, 1500.0, "1 hour")
+    imp = _compute_improvement(duck, USER, _current_band(1500.0))
+    assert imp[("mul", 11, 12)][1] == pytest.approx(2500.0, abs=0.5)

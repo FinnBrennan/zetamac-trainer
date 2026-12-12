@@ -6,6 +6,7 @@ import Nav from '../../components/Nav'
 import { createClient } from '../../lib/supabase/client'
 import { encodeConfigToQuery } from '../../lib/game/engine'
 import { DEFAULT_CONFIG, type OpKey, type SessionConfig } from '../../types'
+import { bandLabel, bestGameStats, isSameLocalDay, type BestGameProblem } from '../../lib/profile/format'
 
 // ---- Types ------------------------------------------------------------------
 
@@ -71,6 +72,8 @@ type GridCell = {
   sample_count: number
   carry_avg_ms?: number | null
   no_carry_avg_ms?: number | null
+  borrow_avg_ms?: number | null
+  no_borrow_avg_ms?: number | null
 }
 
 type OpStat = {
@@ -84,14 +87,7 @@ type OpStat = {
   current_avg_ms: number | null
 }
 
-type BestProblem = {
-  seq: number
-  latency_ms: number
-  op: OpKey
-  a: number
-  b: number
-  answer: number
-}
+type BestProblem = BestGameProblem
 
 // ---- Constants --------------------------------------------------------------
 
@@ -354,37 +350,45 @@ function WeakSpotsHeatmap({ grid }: { grid: GridCell[] }) {
         <span className="flex items-center gap-1"><span className="inline-block w-3 h-3 rounded-sm bg-amber-700" /> &lt;4s</span>
         <span className="flex items-center gap-1"><span className="inline-block w-3 h-3 rounded-sm bg-red-800" /> 4s+</span>
       </div>
-      {hovered && (hovered.carry_avg_ms != null || hovered.no_carry_avg_ms != null) && (
-        <div className="mt-2 text-xs text-zinc-400 bg-zinc-800 rounded px-3 py-2">
-          {OP_LABELS[hovered.op]} {hovered.number}
-          {hovered.carry_avg_ms != null && <> · carry {fmtMs(hovered.carry_avg_ms)}</>}
-          {hovered.no_carry_avg_ms != null && <> · no-carry {fmtMs(hovered.no_carry_avg_ms)}</>}
-        </div>
-      )}
+      {hovered && (() => {
+        const isSub = hovered.op === 'sub'
+        const withC = isSub ? hovered.borrow_avg_ms : hovered.carry_avg_ms
+        const noC = isSub ? hovered.no_borrow_avg_ms : hovered.no_carry_avg_ms
+        const cWord = isSub ? 'borrow' : 'carry'
+        if (withC == null && noC == null) return null
+        return (
+          <div className="mt-2 text-xs text-zinc-400 bg-zinc-800 rounded px-3 py-2">
+            {OP_LABELS[hovered.op]} {hovered.number}
+            {withC != null && <> · {cWord} {fmtMs(withC)}</>}
+            {noC != null && <> · no-{cWord} {fmtMs(noC)}</>}
+          </div>
+        )
+      })()}
     </div>
   )
 }
 
 function BestGameChart({ problems }: { problems: BestProblem[] }) {
-  if (problems.length === 0) return null
+  const { solved, avgMs } = bestGameStats(problems)
+  if (solved.length === 0 || avgMs == null) return null
 
   const W = 580, H = 160
   const padL = 48, padR = 16, padT = 12, padB = 28
   const plotW = W - padL - padR
   const plotH = H - padT - padB
 
-  const maxLatency = Math.max(...problems.map(p => p.latency_ms), 1)
-  const avg = problems.reduce((s, p) => s + p.latency_ms, 0) / problems.length
-  const barW = plotW / problems.length
+  const maxLatency = Math.max(...solved.map(p => p.latency_ms as number), 1)
+  const avg = avgMs
+  const barW = plotW / solved.length
   const avgY = padT + plotH - (avg / maxLatency) * plotH
 
   return (
     <svg viewBox={`0 0 ${W} ${H}`} className="w-full">
       <line x1={padL} y1={avgY} x2={W - padR} y2={avgY} stroke="#52525b" strokeWidth="1" strokeDasharray="3,2" />
       <text x={padL - 4} y={avgY + 4} fill="#52525b" fontSize="9" textAnchor="end" fontFamily="monospace">{fmtMs(avg)}</text>
-      {problems.map((p, i) => {
+      {solved.map((p, i) => {
         const x = padL + i * barW
-        const barH = (p.latency_ms / maxLatency) * plotH
+        const barH = ((p.latency_ms as number) / maxLatency) * plotH
         const y = padT + plotH - barH
         return (
           <rect key={i} x={x + 0.5} y={y} width={Math.max(barW - 1, 0.5)} height={barH} fill={OP_COLORS[p.op]} opacity={0.8} />
@@ -500,7 +504,7 @@ export default function ProfilePage() {
         if (bestSid) {
           const { data: bp } = await supabase
             .from('problems')
-            .select('seq, latency_ms, op, a, b, answer')
+            .select('seq, latency_ms, solved_ms, op, a, b, answer')
             .eq('session_id', bestSid)
             .order('seq', { ascending: true })
           setBestProblems((bp ?? []) as BestProblem[])
@@ -558,7 +562,7 @@ export default function ProfilePage() {
     const w = sortedWeaknesses[0]
     plannerSteps.push({
       label: `Drill ${OP_LABELS[w.op]}`,
-      detail: `${OP_SYMBOLS[w.op]} ${w.band_a_min}–${w.band_a_max} × ${w.band_b_min}–${w.band_b_max} · avg ${fmt(w.avg_latency_ms)}`,
+      detail: `${bandLabel(w, OP_SYMBOLS)} · avg ${fmt(w.avg_latency_ms)}`,
       action: () => router.push(`/drill?config=${encodeConfigToQuery(buildDrillConfig(w))}`),
       actionLabel: 'Drill',
     })
@@ -567,7 +571,7 @@ export default function ProfilePage() {
     const w = sortedWeaknesses[1]
     plannerSteps.push({
       label: `Drill ${OP_LABELS[w.op]}`,
-      detail: `${OP_SYMBOLS[w.op]} ${w.band_a_min}–${w.band_a_max} × ${w.band_b_min}–${w.band_b_max} · avg ${fmt(w.avg_latency_ms)}`,
+      detail: `${bandLabel(w, OP_SYMBOLS)} · avg ${fmt(w.avg_latency_ms)}`,
       action: () => router.push(`/drill?config=${encodeConfigToQuery(buildDrillConfig(w))}`),
       actionLabel: 'Drill',
     })
@@ -625,7 +629,7 @@ export default function ProfilePage() {
         {/* Stats bar */}
         {stats && (
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-            <StatCard label="Best" value={stats.best_score} sub={sessions.length === 1 ? 'today' : undefined} />
+            <StatCard label="Best" value={stats.best_score} sub={sessions.length === 1 && isSameLocalDay(sessions[0].started_at) ? 'today' : undefined} />
             <StatCard label="Ranked Runs" value={sessions.length} sub={sessions.length < 5 ? `of 5 to unlock stats` : undefined} />
             <StatCard
               label="Form"
@@ -741,7 +745,7 @@ export default function ProfilePage() {
                       <span className="text-zinc-500 text-xs w-4 shrink-0">#{w.rank}</span>
                       <span className="text-zinc-200 text-lg font-bold w-5 text-center shrink-0">{OP_SYMBOLS[w.op]}</span>
                       <div className="flex-1 min-w-0">
-                        <p className="text-sm text-white">{w.band_a_min}–{w.band_a_max} {OP_SYMBOLS[w.op]} {w.band_b_min}–{w.band_b_max}</p>
+                        <p className="text-sm text-white">{bandLabel(w, OP_SYMBOLS)}</p>
                         <p className="text-xs text-zinc-500 mt-0.5">
                           {fmt(w.avg_latency_ms)} avg
                           {w.baseline_avg_ms != null && w.improvement_pct != null && (
@@ -785,7 +789,7 @@ export default function ProfilePage() {
                   return (
                     <div key={w.rank}>
                       <div className="flex justify-between text-xs mb-1">
-                        <span className="text-zinc-300">{OP_SYMBOLS[w.op]} {w.band_a_min}–{w.band_a_max}</span>
+                        <span className="text-zinc-300">{bandLabel(w, OP_SYMBOLS)}</span>
                         <span className={faster ? 'text-emerald-400' : slower ? 'text-amber-500' : 'text-zinc-500'}>
                           {faster ? `↓${Math.round(imp)}%` : slower ? `↑${Math.round(Math.abs(imp))}% slower` : 'flat'}
                         </span>
@@ -842,6 +846,7 @@ export default function ProfilePage() {
                     </div>
                   )
                 })}
+                <p className="text-xs text-zinc-600">Total = p90 think + p90 type, summed separately.</p>
                 <div className="flex gap-3 text-xs text-zinc-600 mt-1">
                   <span className="flex items-center gap-1">
                     <span className="inline-block w-2.5 h-2.5 bg-blue-700 rounded-sm" /> think p90
@@ -992,10 +997,10 @@ export default function ProfilePage() {
         </div>
 
         {/* Best game */}
-        {bestProblems.length > 0 && (
+        {bestGameStats(bestProblems).solvedCount > 0 && (
           <Card title={`Best Game · ${stats?.best_score ?? '?'} pts`}>
             <BestGameChart problems={bestProblems} />
-            <p className="text-xs text-zinc-500 mt-2 text-center">{bestProblems.length} problems solved</p>
+            <p className="text-xs text-zinc-500 mt-2 text-center">{bestGameStats(bestProblems).solvedCount} problems solved</p>
           </Card>
         )}
 
@@ -1027,7 +1032,7 @@ export default function ProfilePage() {
           <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
             <div className="text-xs text-zinc-500 flex flex-wrap gap-x-4 gap-y-1">
               {stats?.problems_played != null && (
-                <span>{stats.problems_played.toLocaleString()} problems solved</span>
+                <span>{stats.problems_played.toLocaleString()} problems in stats</span>
               )}
               {stats?.total_keystrokes != null && (
                 <span>{stats.total_keystrokes.toLocaleString()} keystrokes</span>

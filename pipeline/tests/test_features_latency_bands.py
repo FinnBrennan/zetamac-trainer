@@ -20,7 +20,7 @@ BASE_SESSION = {
     "started_at": None,
     "seed": 1,
     "app_version": "0.1.0",
-    "settings": {},
+    "settings": {}, "is_clean": True,
 }
 
 

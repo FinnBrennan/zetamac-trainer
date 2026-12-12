@@ -28,7 +28,7 @@ def _session(sid=SID, mode="ranked", score=20, duration_s=120):
     return {
         "id": sid, "user_id": USER, "mode": mode, "ruleset": "default_v1",
         "score": score, "duration_s": duration_s, "started_at": None,
-        "seed": 1, "app_version": "0.1.0", "settings": {},
+        "seed": 1, "app_version": "0.1.0", "settings": {}, "is_clean": True,
     }
 
 
@@ -145,7 +145,7 @@ def test_latency_7d_ago_none_on_first_observation(duck):
 def test_upsert_returns_false_with_no_data(duck):
     pg = AsyncMock()
     pg.execute = AsyncMock()
-    result = asyncio.run(upsert_profile_stats(duck, pg, USER))
+    result = asyncio.run(upsert_profile_stats(duck, pg, USER, tz="UTC"))
     assert result is False
     pg.execute.assert_not_called()
 
@@ -154,7 +154,7 @@ def test_upsert_returns_true_with_data(duck):
     _write_clean_session(duck)
     pg = AsyncMock()
     pg.execute = AsyncMock()
-    result = asyncio.run(upsert_profile_stats(duck, pg, USER))
+    result = asyncio.run(upsert_profile_stats(duck, pg, USER, tz="UTC"))
     assert result is True
     pg.execute.assert_called_once()
 
@@ -163,7 +163,7 @@ def test_upsert_params_match_schema(duck):
     _write_clean_session(duck, score=25)
     pg = AsyncMock()
     pg.execute = AsyncMock()
-    asyncio.run(upsert_profile_stats(duck, pg, USER))
+    asyncio.run(upsert_profile_stats(duck, pg, USER, tz="UTC"))
 
     call = pg.execute.call_args
     params = call[0][1]
@@ -248,3 +248,49 @@ def test_total_keystrokes_non_negative(duck):
     result = build_profile_stats(duck, USER)
     if result.total_keystrokes is not None:
         assert result.total_keystrokes >= 0
+
+
+# ---------------------------------------------------------------------------
+# Regression: best score covers every ranked run (matches the leaderboard)
+# ---------------------------------------------------------------------------
+
+def test_best_score_includes_quit_run(duck):
+    _write_clean_session(duck, sid=SID, score=25)
+    quit_sid = "ffffffff-3333-0000-0000-000000000077"
+    write_session(duck, _session(sid=quit_sid, score=40))
+    write_problems(duck, [_problem(88001, 0, session_id=quit_sid)], 120)
+    duck.execute("UPDATE sessions SET is_clean = false WHERE id = ?", [quit_sid])
+    result = build_profile_stats(duck, USER)
+    assert result.best_score == 40
+    assert result.best_session_id == quit_sid
+    # sessions_played still counts clean runs only
+    assert result.sessions_played == 1
+
+
+# ---------------------------------------------------------------------------
+# Regression: warm-up days follow the player's timezone, not the host's
+# ---------------------------------------------------------------------------
+
+def test_warmup_day_boundary_uses_given_timezone(duck):
+    # Four clean runs straddling 12:00 UTC: UTC calendar day is Dec 12 for all four,
+    # but in Auckland (UTC+13) the last three fall on Dec 13.
+    times = [
+        datetime(2026, 12, 12, 10, 0, tzinfo=UTC),
+        datetime(2026, 12, 12, 11, 0, tzinfo=UTC),
+        datetime(2026, 12, 12, 12, 0, tzinfo=UTC),
+        datetime(2026, 12, 12, 13, 0, tzinfo=UTC),
+    ]
+    scores = [10, 20, 30, 40]
+    for i, (t, s) in enumerate(zip(times, scores)):
+        sid = f"ffffffff-3333-0000-0000-00000000010{i}"
+        write_session(duck, {**_session(sid=sid, score=s), "started_at": t})
+        write_problems(duck, [_problem(90000 + i, 0, session_id=sid)], 120)
+        update_session_is_clean(duck, sid, 120)
+
+    utc = build_profile_stats(duck, USER, tz="UTC")
+    assert utc.warmup_score_1_3 == pytest.approx(20.0)   # ranks 1-3 are 10, 20, 30
+    assert utc.warmup_score_4_6 == pytest.approx(40.0)   # rank 4 is 40
+
+    auckland = build_profile_stats(duck, USER, tz="Pacific/Auckland")
+    assert auckland.warmup_score_1_3 == pytest.approx(25.0)  # Dec 12: 10; Dec 13: 20, 30, 40
+    assert auckland.warmup_score_4_6 is None

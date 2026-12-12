@@ -19,7 +19,7 @@ def _session(sid=SID):
     return {
         "id": sid, "user_id": USER, "mode": "ranked", "ruleset": "default_v1",
         "score": 10, "duration_s": 120, "started_at": None,
-        "seed": 1, "app_version": "0.1.0", "settings": {},
+        "seed": 1, "app_version": "0.1.0", "settings": {}, "is_clean": True,
     }
 
 
